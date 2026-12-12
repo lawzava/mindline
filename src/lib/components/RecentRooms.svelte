@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { goto } from '$app/navigation';
+	import { resolve } from '$app/paths';
 	import { recentRooms, user, type RecentRoom } from '$lib/stores';
 	import { senderHue } from '$lib/utils';
 	import { Input } from '$lib/components/ui/input';
@@ -61,7 +62,7 @@
 		// The on-device keystore opens the room; only entries from older
 		// versions (not yet migrated) still carry a fragment.
 		const fragment = room.key ? `#${room.key}` : '';
-		goto(`/${room.id}${fragment}`);
+		goto(resolve(`/${room.id}${fragment}`));
 	}
 
 	function startEdit(room: RecentRoom, event: Event) {

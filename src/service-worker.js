@@ -13,12 +13,11 @@
 
 const sw = /** @type {ServiceWorkerGlobalScope} */ (/** @type {unknown} */ (self));
 import { build, files, version } from '$service-worker';
+import { keepPage } from './lib/offline';
 
 const CACHE = `mindline-${version}`;
 // Burn (src/lib/storage/burn.ts) deletes a room's page from caches with this prefix.
 const PAGES = `mindline-pages-${version}`;
-/** Pages kept for offline use; the oldest go first. */
-const MAX_PAGES = 20;
 // env-config.js is injected per deploy at publish time; caching it would
 // freeze stale runtime config (signaling host) across releases.
 const ASSETS = [...build, ...files.filter((f) => !f.includes('env-config'))];
@@ -60,31 +59,7 @@ sw.addEventListener('activate', (event) => {
  * @param {URL} url
  */
 function pageKey(url) {
-	return new URL(url.pathname, url.origin).href;
-}
-
-/**
- * Keep a page for offline use. Only a page of this worker's own build is
- * kept (x-mindline-build, set in hooks.server.ts): a newer page names files
- * this worker never cached and would open blank offline. Failures here
- * (a full quota) never affect the page itself.
- * @param {string} key
- * @param {Response} response
- */
-async function keepPage(key, response) {
-	if (response.headers.get('x-mindline-build') !== version) return;
-	try {
-		const cache = await caches.open(PAGES);
-		// Re-inserted so the latest visit sorts last; the oldest go first.
-		await cache.delete(key);
-		await cache.put(key, response);
-		const keys = await cache.keys();
-		for (const old of keys.slice(0, Math.max(0, keys.length - MAX_PAGES))) {
-			await cache.delete(old);
-		}
-	} catch {
-		/* storage full or unavailable: the page still loads, just not offline */
-	}
+	return url.origin + url.pathname;
 }
 
 /**
@@ -101,7 +76,7 @@ async function page(event) {
 		throw error;
 	}
 	if (response.ok && response.type === 'basic') {
-		event.waitUntil(keepPage(key, response.clone()));
+		event.waitUntil(keepPage(version, key, response.clone()));
 	}
 	return response;
 }

@@ -22,5 +22,8 @@
 		{@render children()}
 	</main>
 
-	<Toaster />
+	<Toaster
+		offset={{ top: 'calc(4rem + env(safe-area-inset-top))', left: 24, right: 24 }}
+		mobileOffset={{ top: 'calc(4rem + env(safe-area-inset-top))', left: 12, right: 12 }}
+	/>
 </div>

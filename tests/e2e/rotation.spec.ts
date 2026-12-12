@@ -14,7 +14,6 @@ import {
 /** Record the generation of every outgoing 'msg' envelope (PROTOCOL.md §1.4). */
 async function hookSentGenerations(page: Page): Promise<void> {
 	await page.addInitScript(() => {
-		// eslint-disable-next-line @typescript-eslint/no-explicit-any
 		const w = window as any;
 		w.__sentG = [];
 		const originalSend = RTCDataChannel.prototype.send;
@@ -29,7 +28,6 @@ async function hookSentGenerations(page: Page): Promise<void> {
 			} catch {
 				/* binary frames */
 			}
-			// eslint-disable-next-line @typescript-eslint/no-explicit-any
 			return originalSend.call(this, data as any);
 		};
 	});
@@ -37,7 +35,6 @@ async function hookSentGenerations(page: Page): Promise<void> {
 
 const lastSent = (page: Page) =>
 	page.evaluate(() => {
-		// eslint-disable-next-line @typescript-eslint/no-explicit-any
 		const sent = ((window as any).__sentG || []) as number[];
 		return sent.length ? sent[sent.length - 1] : -1;
 	});

@@ -5,6 +5,7 @@ const useLocalWebServer = !process.env.APP_BASE_URL;
 
 export default defineConfig({
 	testDir: './tests/e2e',
+	testIgnore: '**/offline-production.spec.ts',
 	timeout: 60000, // Increased for P2P connection tests
 	expect: { timeout: 10000 },
 	fullyParallel: false, // P2P tests need sequential execution

@@ -63,6 +63,7 @@ let admissionCtl: AdmissionController | null = null;
 let lifetime: AbortController | null = null;
 let retryTimer: ReturnType<typeof setTimeout> | null = null;
 let repairing = false;
+let initializing = false;
 let joinRejected = false;
 let failedInit: { roomId: string; config?: Partial<P2PConfig> } | null = null;
 let clearRepeat: ReturnType<typeof setTimeout> | null = null;
@@ -168,14 +169,24 @@ export async function initializeP2P(roomId: string, config?: Partial<P2PConfig>)
 	console.log('[P2P Manager] Initializing P2P for room:', roomId);
 	if (lifetime) disconnectP2P();
 	failedInit = null;
+	joinRejected = false;
+	initializing = true;
+	const startedOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
 	lifetime = new AbortController();
 	const { signal } = lifetime;
 	try {
 		await startSession(roomId, signal, config);
+		if (!signal.aborted) initializing = false;
 	} catch (error) {
 		if (signal.aborted) return;
 		const attemptedJoin = p2pConnection !== null;
 		disconnectP2P();
+		joinRejected = error instanceof JoinRejectedError;
+		// The browser may have come online before this offline join settled.
+		// Only retry after teardown, and never retry a server refusal automatically.
+		if (attemptedJoin && !joinRejected && startedOffline && navigator.onLine) {
+			return initializeP2P(roomId, config);
+		}
 		if (attemptedJoin) failedInit = { roomId, config };
 		connection.setError(error instanceof Error ? error.message : 'Connection failed');
 		throw error;
@@ -424,6 +435,7 @@ export function disconnectP2P(): void {
 	console.log('[P2P Manager] Disconnecting (sync)');
 
 	failedInit = null;
+	initializing = false;
 	lifetime?.abort();
 	lifetime = null;
 	cancelDraft();
@@ -992,7 +1004,8 @@ export async function reconnectP2P(): Promise<boolean> {
 }
 
 async function resumeSignaling(): Promise<boolean> {
-	if (!p2pConnection || p2pConnection.isWebSocketConnected() || joinRejected) return false;
+	if (initializing || !p2pConnection || p2pConnection.isWebSocketConnected() || joinRejected)
+		return false;
 	if (retryTimer) clearTimeout(retryTimer);
 	retryTimer = null;
 	return repairSignaling(p2pConnection, 1);
@@ -1127,8 +1140,13 @@ export function cleanupNetworkHandler(): void {
 /**
  * Setup page lifecycle handlers for graceful cleanup on close/navigate
  */
-export function setupPageLifecycleHandlers(): void {
+export function setupPageLifecycleHandlers(roomId: string): void {
 	if (typeof window === 'undefined') return;
+	cleanupPageLifecycleHandlers();
+
+	const handleOnline = () => {
+		if (failedInit?.roomId === roomId && !joinRejected) void reconnectP2P();
+	};
 
 	// pagehide is more reliable than beforeunload on mobile
 	const handlePageHide = (event: PageTransitionEvent) => {
@@ -1145,11 +1163,13 @@ export function setupPageLifecycleHandlers(): void {
 		disconnectP2P();
 	};
 
+	window.addEventListener('online', handleOnline);
 	window.addEventListener('pagehide', handlePageHide);
 	window.addEventListener('beforeunload', handleBeforeUnload);
 
 	// Store cleanup function
 	pageLifecycleCleanup = () => {
+		window.removeEventListener('online', handleOnline);
 		window.removeEventListener('pagehide', handlePageHide);
 		window.removeEventListener('beforeunload', handleBeforeUnload);
 	};

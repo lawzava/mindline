@@ -1,13 +1,13 @@
 <script lang="ts">
 	import { Lock } from 'lucide-svelte';
 	import { Button } from '$lib/components/ui/button';
-	import * as AlertDialog from '$lib/components/ui/alert-dialog';
+	import DeviceLockConfirm from './DeviceLockConfirm.svelte';
 	import { removeAllRoomsAndLock, unlockWithPasskey } from '$lib/stores/lock';
 
 	// Shown instead of the app while this device is locked (PROTOCOL.md §4).
 	let busy = $state(false);
 	let error = $state<string | null>(null);
-	let showForget = $state(false);
+	let confirmation: DeviceLockConfirm;
 
 	async function unlockNow() {
 		busy = true;
@@ -47,7 +47,7 @@
 			<p class="text-sm text-destructive" role="alert" data-testid="unlock-error">{error}</p>
 		{/if}
 		<button
-			onclick={() => (showForget = true)}
+			onclick={() => confirmation.show()}
 			class="text-xs text-muted-foreground underline underline-offset-2 hover:text-foreground"
 		>
 			Lost the passkey?
@@ -55,25 +55,15 @@
 	</div>
 </div>
 
-<AlertDialog.Root bind:open={showForget}>
-	<AlertDialog.Content>
-		<AlertDialog.Header>
-			<AlertDialog.Title>Remove every room from this device?</AlertDialog.Title>
-			<AlertDialog.Description>
-				Without the passkey, the rooms saved here cannot be opened. Removing them deletes their
-				messages, media, and keys from this device and turns the lock off. Other people keep their
-				copies, and you can rejoin any room with its invite link.
-			</AlertDialog.Description>
-		</AlertDialog.Header>
-		<AlertDialog.Footer>
-			<AlertDialog.Cancel>Cancel</AlertDialog.Cancel>
-			<AlertDialog.Action
-				onclick={forget}
-				class="bg-destructive text-destructive-foreground hover:bg-destructive/90"
-				data-testid="forget-lock-btn"
-			>
-				Remove rooms
-			</AlertDialog.Action>
-		</AlertDialog.Footer>
-	</AlertDialog.Content>
-</AlertDialog.Root>
+<DeviceLockConfirm
+	bind:this={confirmation}
+	title="Remove every room from this device?"
+	label="Remove rooms"
+	testId="forget-lock-btn"
+	destructive
+	confirm={forget}
+>
+	Without the passkey, the rooms saved here cannot be opened. Removing them deletes their messages,
+	media, and keys from this device and turns the lock off. Other people keep their copies, and you
+	can rejoin any room with its invite link.
+</DeviceLockConfirm>

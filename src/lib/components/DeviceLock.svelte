@@ -1,8 +1,8 @@
 <script lang="ts">
-	import { onMount } from 'svelte';
+	import { onMount, tick } from 'svelte';
 	import { Lock } from 'lucide-svelte';
 	import { toast } from 'svelte-sonner';
-	import * as AlertDialog from '$lib/components/ui/alert-dialog';
+	import DeviceLockConfirm from './DeviceLockConfirm.svelte';
 	import { passkeySupported } from '$lib/passkey';
 	import {
 		deviceLock,
@@ -16,7 +16,7 @@
 	// The start page's control for the passkey lock (PROTOCOL.md §4).
 	let supported = $state(false);
 	let busy = $state(false);
-	let showConfirm = $state(false);
+	let confirmation: DeviceLockConfirm;
 	let orphans = $state(0);
 
 	onMount(() => {
@@ -26,7 +26,8 @@
 
 	async function askToLock() {
 		orphans = (await roomsWithoutLink()).length;
-		showConfirm = true;
+		await tick();
+		confirmation?.show();
 	}
 
 	async function run(action: () => Promise<void>, failure: string) {
@@ -71,35 +72,21 @@
 	</div>
 {/if}
 
-<AlertDialog.Root bind:open={showConfirm}>
-	<AlertDialog.Content>
-		<AlertDialog.Header>
-			<AlertDialog.Title>Lock Mindline with a passkey?</AlertDialog.Title>
-			<AlertDialog.Description>
-				Each time Mindline opens on this device, it will ask for the passkey (fingerprint, face, or
-				PIN). Without it, nobody holding this device can open your rooms. If you lose the passkey,
-				you can remove the rooms and rejoin them with their invite links. Links you opened before
-				may still be in this browser's history: clear it to remove them.
-				{#if orphans > 0}
-					<strong class="mt-2 block text-foreground" data-testid="lock-orphans">
-						{orphans === 1 ? '1 older room' : `${orphans} older rooms`} on this device
-						{orphans === 1 ? 'has' : 'have'} no saved invite link and will be removed.
-					</strong>
-				{/if}
-			</AlertDialog.Description>
-		</AlertDialog.Header>
-		<AlertDialog.Footer>
-			<AlertDialog.Cancel>Cancel</AlertDialog.Cancel>
-			<AlertDialog.Action
-				onclick={() => {
-					// Closed first: the passkey prompt takes focus from the dialog.
-					showConfirm = false;
-					void run(turnOnLock, 'The lock could not be turned on.');
-				}}
-				data-testid="lock-confirm-btn"
-			>
-				Make a passkey
-			</AlertDialog.Action>
-		</AlertDialog.Footer>
-	</AlertDialog.Content>
-</AlertDialog.Root>
+<DeviceLockConfirm
+	bind:this={confirmation}
+	title="Lock Mindline with a passkey?"
+	label="Make a passkey"
+	testId="lock-confirm-btn"
+	confirm={() => run(turnOnLock, 'The lock could not be turned on.')}
+>
+	Each time Mindline opens on this device, it will ask for the passkey (fingerprint, face, or PIN).
+	Without it, nobody holding this device can open your rooms. If you lose the passkey, you can
+	remove the rooms and rejoin them with their invite links. Links you opened before may still be in
+	this browser's history: clear it to remove them.
+	{#if orphans > 0}
+		<strong class="mt-2 block text-foreground" data-testid="lock-orphans">
+			{orphans === 1 ? '1 older room' : `${orphans} older rooms`} on this device
+			{orphans === 1 ? 'has' : 'have'} no saved invite link and will be removed.
+		</strong>
+	{/if}
+</DeviceLockConfirm>

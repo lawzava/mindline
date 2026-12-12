@@ -61,7 +61,7 @@
 		</div>
 	</div>
 	<div class="grid grid-cols-2 divide-x divide-border border-y border-border py-5">
-		{#each ['Mia', 'Theo'] as name, i}
+		{#each ['Mia', 'Theo'] as name, i (name)}
 			<div class="min-w-0 space-y-2 last:pl-4 sm:last:pl-6">
 				<p class="text-sm font-medium">{name}</p>
 				<p

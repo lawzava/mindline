@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { page } from '$app/state';
 	import { goto, replaceState } from '$app/navigation';
+	import { resolve } from '$app/paths';
 	import { onMount, onDestroy } from 'svelte';
 	import { MessageList, MessageInput, ConnectionStatus } from '$lib/components/chat';
 	import {
@@ -16,7 +17,9 @@
 	import { peopleLabel } from '$lib/presence';
 	import LiveDraft from '$lib/components/chat/LiveDraft.svelte';
 	import { clearRoomMessages, loadRoomMessages, saveRoomMessages } from '$lib/storage/messages';
-	import { burnRoomData } from '$lib/storage/burn';
+	import { burnRoomData, forgetOfflinePage } from '$lib/storage/burn';
+	import { version } from '$app/environment';
+	import { rememberRoom } from '$lib/offline';
 	import { burnRoomBlobs } from '$lib/media/blob-store';
 	import {
 		initializeP2P,
@@ -141,7 +144,11 @@
 				try {
 					// A write may have committed after the other tab deleted its media,
 					// but before this notification arrived. Cancel first, then erase it.
-					await Promise.all([clearRoomMessages(burnedRoomId), burnRoomBlobs(burnedRoomId)]);
+					await Promise.all([
+						clearRoomMessages(burnedRoomId),
+						burnRoomBlobs(burnedRoomId),
+						forgetOfflinePage(burnedRoomId)
+					]);
 					toast.info('This room was burned in another tab');
 				} catch (error) {
 					console.error('[Room] cross-tab burn cleanup failed:', error);
@@ -151,7 +158,7 @@
 				recentRooms.remove(burnedRoomId);
 				if (destroyed || roomId !== burnedRoomId) return;
 				currentRoomId.clear();
-				goto('/');
+				goto(resolve('/'));
 			};
 		} catch {
 			/* BroadcastChannel unsupported: single-tab burn only */
@@ -260,12 +267,12 @@
 					"P2P connection failed. Running in local mode - messages won't sync with others."
 				);
 			}
-			// A local session may later connect through the manual retry button.
+			// A local session may later connect on return online or manual retry.
 			if (isMobile) {
 				setupVisibilityHandler(id, p2pConfig);
 				setupNetworkHandler(id, p2pConfig);
 			}
-			setupPageLifecycleHandlers();
+			setupPageLifecycleHandlers(id);
 		} catch (error) {
 			console.error('Failed to join room:', error);
 			toast.error('Failed to join room');
@@ -278,9 +285,11 @@
 				// With the lock on, the key is saved sealed; the address bar must not
 				// keep a copy in browser history (§4). Invites still copy from the menu.
 				if (window.location.hash && isUnlocked()) {
-					replaceState(window.location.pathname + window.location.search, page.state);
+					// An empty URL reference keeps the current path and query but drops the hash.
+					replaceState('', page.state);
 				}
 				recentRooms.record(id, Date.now());
+				void rememberRoom(version, current);
 				void loadInviteKey(id).then((raw) => raw && rememberInvite(id, toKeyFragment(raw)));
 			}
 		}
@@ -555,12 +564,14 @@
 		const id = roomId;
 		if (burn && id) {
 			// Disconnect first so no handler persists anything mid-burn.
+			const burning = ++entry;
 			disconnectP2P();
 			try {
 				await burnRoomData(id);
 			} catch (error) {
 				// Stay in the room: navigating away would hide the failure
 				// while data remains on the device.
+				if (entry === burning && roomId === id) isLoading = false;
 				console.error('[Room] burn failed:', error);
 				toast.error('Burn incomplete: some data may remain on this device. Try again.');
 				return;
@@ -569,7 +580,7 @@
 			recentRooms.remove(id); // burned: drop the rejoin entry too
 		}
 		currentRoomId.clear();
-		goto('/');
+		goto(resolve('/'));
 	}
 
 	function handleEdit(messageId: string, newContent: string) {
@@ -656,7 +667,7 @@
 				void claimAndEnter(roomId);
 			}}>Try again</Button
 		>
-		<Button variant="outline" onclick={() => goto('/')}>Back to start</Button>
+		<Button variant="outline" onclick={() => goto(resolve('/'))}>Back to start</Button>
 	</div>
 {:else if isKnocking}
 	<div class="flex flex-1 items-center justify-center p-4" data-testid="knocking-state">
@@ -666,7 +677,7 @@
 				Your link is missing the room key. Ask the person who invited you for the full invite link;
 				it ends with <code>#k=...</code> and never reaches our servers.
 			</p>
-			<Button variant="outline" onclick={() => goto('/')}>Back to start</Button>
+			<Button variant="outline" onclick={() => goto(resolve('/'))}>Back to start</Button>
 		</div>
 	</div>
 {:else if isBurnedHere}
@@ -679,7 +690,7 @@
 			</p>
 			<div class="flex gap-2">
 				<Button onclick={openBurnedAgain}>Open it again</Button>
-				<Button variant="outline" onclick={() => goto('/')}>Back to start</Button>
+				<Button variant="outline" onclick={() => goto(resolve('/'))}>Back to start</Button>
 			</div>
 		</div>
 	</div>
@@ -692,7 +703,7 @@
 			</p>
 			<div class="flex gap-2">
 				<Button onclick={useHere}>Use here</Button>
-				<Button variant="outline" onclick={() => goto('/')}>Back to start</Button>
+				<Button variant="outline" onclick={() => goto(resolve('/'))}>Back to start</Button>
 			</div>
 		</div>
 	</div>
@@ -739,7 +750,7 @@
 					? 'Messages sent from now on do not reach this device. Someone in the room can let you back in if you open the link again.'
 					: 'Someone in the room chose not to let you in. You can open the link again later to ask again.'}
 			</p>
-			<Button variant="outline" onclick={() => goto('/')}>Back to start</Button>
+			<Button variant="outline" onclick={() => goto(resolve('/'))}>Back to start</Button>
 		</div>
 	</div>
 {:else if isKeyMismatch}
@@ -755,7 +766,7 @@
 				<Button onclick={() => window.location.assign(window.location.pathname)}
 					>Open saved room</Button
 				>
-				<Button variant="outline" onclick={() => goto('/')}>Back to start</Button>
+				<Button variant="outline" onclick={() => goto(resolve('/'))}>Back to start</Button>
 			</div>
 		</div>
 	</div>
@@ -827,7 +838,7 @@
 							<div class="space-y-2">
 								<p class="text-xs font-medium text-muted-foreground">Room {roomId?.slice(0, 8)}…</p>
 								<div role="group" aria-label="Layout" class="flex rounded-lg bg-muted p-1 text-sm">
-									{#each ['Conversation', 'Together'] as layout}
+									{#each ['Conversation', 'Together'] as layout (layout)}
 										<button
 											class="min-h-10 flex-1 rounded-md aria-pressed:bg-background aria-pressed:font-medium aria-pressed:shadow-sm"
 											aria-pressed={preferTogether === (layout === 'Together')}

@@ -64,10 +64,9 @@
 		{/snippet}
 	</Popover.Trigger>
 	<Popover.Content class="w-auto p-2">
-		<!-- svelte-ignore a11y_no_static_element_interactions -->
 		<!-- svelte-ignore a11y_interactive_supports_focus -->
 		<div class="flex gap-1" role="listbox" aria-label="Emoji reactions" onkeydown={handleKeydown}>
-			{#each emojis as emoji, index}
+			{#each emojis as emoji, index (emoji)}
 				<button
 					onclick={() => handleSelect(emoji)}
 					role="option"

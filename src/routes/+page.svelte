@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { goto } from '$app/navigation';
+	import { resolve } from '$app/paths';
 	import { version } from '$app/environment';
 	import { Button } from '$lib/components/ui/button';
 	import { Input } from '$lib/components/ui/input';
@@ -72,10 +73,10 @@
 		// A locked device keeps the key out of the address bar and history (§4).
 		if (get(deviceLock) === 'unlocked') {
 			handOffRoomKey(id, key);
-			await goto(`/${id}`);
+			await goto(resolve('/[roomId]', { roomId: id }));
 			return;
 		}
-		await goto(`/${id}#${toKeyFragment(key)}`);
+		await goto(resolve(`/${id}#${toKeyFragment(key)}`));
 	}
 
 	async function joinRoom() {
@@ -91,7 +92,7 @@
 			const saved = await loadRoomKeys(room).catch(() => null);
 			if (saved && (await loadRatchetState(room).catch(() => null))) {
 				ensureUser();
-				await goto(`/${room}`);
+				await goto(resolve('/[roomId]', { roomId: room }));
 				return;
 			}
 		}
@@ -103,10 +104,10 @@
 		ensureUser();
 		if (get(deviceLock) === 'unlocked') {
 			handOffRoomKey(room, key);
-			await goto(`/${room}`);
+			await goto(resolve('/[roomId]', { roomId: room }));
 			return;
 		}
-		await goto(`/${room}${fragment}`);
+		await goto(resolve(`/${room}${fragment}`));
 	}
 
 	function handleKeydown(e: KeyboardEvent) {

@@ -61,6 +61,24 @@ jobs:
           # grep: 0 = a file matched (listed above), 2 = a directory is missing
           test "$status" -eq 1
 
+      - name: Verify build artifacts
+        run: |
+          ls -la build/
+          test -f build/index.js
+          test -f build/handler.js
+
+      - name: Check production offline support and JavaScript budget (blocking)
+        id: production
+        run: pnpm run test:e2e:production
+
+      - name: Retain production browser failure traces
+        if: ${{ failure() && steps.production.outcome == 'failure' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: production-browser-traces
+          path: test-results/**/trace.zip
+          retention-days: 7
+
       - name: Run required E2E suite (blocking)
         id: required_e2e
         env:
@@ -93,9 +111,3 @@ jobs:
             test-results/
             ${{ runner.temp }}/mindline-signaling.log
           retention-days: 7
-
-      - name: Verify build artifacts
-        run: |
-          ls -la build/
-          test -f build/index.js
-          test -f build/handler.js

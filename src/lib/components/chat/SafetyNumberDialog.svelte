@@ -117,7 +117,6 @@
 				</div>
 			{/if}
 			{#if scanning}
-				<!-- svelte-ignore a11y_media_has_caption -->
 				<video
 					bind:this={video}
 					playsinline

@@ -110,8 +110,7 @@
 	function dayLabel(timestamp: number): string {
 		const date = new Date(timestamp);
 		const today = new Date();
-		const yesterday = new Date(today);
-		yesterday.setDate(today.getDate() - 1);
+		const yesterday = new Date(today.getFullYear(), today.getMonth(), today.getDate() - 1);
 		if (date.toDateString() === today.toDateString()) return 'Today';
 		if (date.toDateString() === yesterday.toDateString()) return 'Yesterday';
 		return date.toLocaleDateString([], { month: 'long', day: 'numeric', year: 'numeric' });
@@ -121,18 +120,18 @@
 	// the bubble cools in place instead of popping in. Track which senders
 	// had a draft moments ago (drafts are keyed by peerId; messages may
 	// carry an app-level sender id, so names are tracked too).
-	const recentDrafts = new Map<string, number>();
+	const recentDrafts: Record<string, number> = Object.create(null);
 	$effect(() => {
 		const now = Date.now();
 		for (const d of $draftsList) {
-			recentDrafts.set(d.peerId, now);
-			recentDrafts.set(`name:${d.senderName}`, now);
+			recentDrafts[d.peerId] = now;
+			recentDrafts[`name:${d.senderName}`] = now;
 		}
 	});
 
 	function latchesIn(message: Message): boolean {
 		const seen =
-			recentDrafts.get(message.sender_id) ?? recentDrafts.get(`name:${message.sender_name}`) ?? 0;
+			recentDrafts[message.sender_id] ?? recentDrafts[`name:${message.sender_name}`] ?? 0;
 		return Date.now() - seen < 1500;
 	}
 

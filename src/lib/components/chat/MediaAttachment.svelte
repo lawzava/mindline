@@ -188,6 +188,7 @@
 	{:else}
 		<a
 			href={objectUrl ?? '#'}
+			rel="external"
 			download={attachment.name}
 			class="flex items-center gap-3 rounded-md border border-border px-3 py-2 hover:bg-muted/60 transition-colors"
 			class:pointer-events-none={!objectUrl}

@@ -17,7 +17,6 @@ test.describe('Required Network', () => {
 
 		// Disable WebRTC in both clients so chat must use relay fallback.
 		await page.addInitScript(() => {
-			// eslint-disable-next-line @typescript-eslint/no-explicit-any
 			(window as any).__relayFrames = [];
 			const originalSend = WebSocket.prototype.send;
 			WebSocket.prototype.send = function (
@@ -26,7 +25,6 @@ test.describe('Required Network', () => {
 				try {
 					if (typeof data === 'string') {
 						const parsed = JSON.parse(data);
-						// eslint-disable-next-line @typescript-eslint/no-explicit-any
 						if (parsed?.type === 'relay') (window as any).__relayFrames.push(parsed);
 					}
 				} catch {
@@ -35,7 +33,6 @@ test.describe('Required Network', () => {
 				return originalSend.call(this, data);
 			};
 
-			// eslint-disable-next-line @typescript-eslint/no-explicit-any
 			(window as any).RTCPeerConnection = class BrokenRTCPeerConnection {
 				constructor() {
 					throw new Error('WebRTC disabled for relay test');
@@ -45,7 +42,6 @@ test.describe('Required Network', () => {
 
 		const contextB = await createSecondContext(browser);
 		await contextB.addInitScript(() => {
-			// eslint-disable-next-line @typescript-eslint/no-explicit-any
 			(window as any).__relayFrames = [];
 			const originalSend = WebSocket.prototype.send;
 			WebSocket.prototype.send = function (
@@ -54,7 +50,6 @@ test.describe('Required Network', () => {
 				try {
 					if (typeof data === 'string') {
 						const parsed = JSON.parse(data);
-						// eslint-disable-next-line @typescript-eslint/no-explicit-any
 						if (parsed?.type === 'relay') (window as any).__relayFrames.push(parsed);
 					}
 				} catch {
@@ -63,7 +58,6 @@ test.describe('Required Network', () => {
 				return originalSend.call(this, data);
 			};
 
-			// eslint-disable-next-line @typescript-eslint/no-explicit-any
 			(window as any).RTCPeerConnection = class BrokenRTCPeerConnection {
 				constructor() {
 					throw new Error('WebRTC disabled for relay test');
@@ -84,7 +78,6 @@ test.describe('Required Network', () => {
 			pageB.locator('[data-testid="message-list"]').getByText('relay-only-message')
 		).toBeVisible({ timeout: 15000 });
 		const relayFrames = await page.evaluate(() => {
-			// eslint-disable-next-line @typescript-eslint/no-explicit-any
 			return (window as any).__relayFrames || [];
 		});
 
@@ -114,7 +107,6 @@ test.describe('Required Network', () => {
 		await page.locator('[data-testid="message-input"]').fill('draft never relays');
 		await page.waitForTimeout(1500);
 		const ephFrames = await page.evaluate(() => {
-			// eslint-disable-next-line @typescript-eslint/no-explicit-any
 			return ((window as any).__relayFrames || []).filter(
 				(frame: { data?: { envelope?: { t?: string } } }) => frame?.data?.envelope?.t === 'eph'
 			);

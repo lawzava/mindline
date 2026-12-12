@@ -30,7 +30,7 @@
 
 {#if reactionList.length > 0}
 	<div class={cn('flex flex-wrap gap-1 mt-1', isMe ? 'justify-end' : 'justify-start')}>
-		{#each reactionList as reaction}
+		{#each reactionList as reaction (reaction.emoji)}
 			<button
 				onclick={() => onToggleReaction(reaction.emoji)}
 				aria-label={reaction.hasReacted

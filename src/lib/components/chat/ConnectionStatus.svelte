@@ -87,13 +87,13 @@
 	// per device; the cache is per page, so a reload recomputes from the
 	// keys the peer presents now.
 	let safety = $state<Record<string, { number: string; fingerprint: string }>>({});
-	const pendingSafety = new Set<string>();
+	const pendingSafety: Record<string, true> = Object.create(null);
 	$effect(() => {
 		for (const id of $connectedPeers) {
-			if (safety[id] || pendingSafety.has(id)) continue;
-			pendingSafety.add(id);
+			if (safety[id] || pendingSafety[id]) continue;
+			pendingSafety[id] = true;
 			void getPeerSafety(id).then((s) => {
-				pendingSafety.delete(id);
+				delete pendingSafety[id];
 				if (s) safety = { ...safety, [id]: s };
 			});
 		}
@@ -106,12 +106,12 @@
 	}
 
 	// Warn once per device: changed keys, or a stranger using a verified name.
-	const warned = new Set<string>();
+	const warned: Record<string, true> = Object.create(null);
 	$effect(() => {
 		for (const id of $connectedPeers) {
 			const st = statusOf(id);
-			if ((st !== 'changed' && st !== 'impostor') || warned.has(id)) continue;
-			warned.add(id);
+			if ((st !== 'changed' && st !== 'impostor') || warned[id]) continue;
+			warned[id] = true;
 			const name = getPeerDisplayName(id);
 			toast.warning(
 				st === 'changed'

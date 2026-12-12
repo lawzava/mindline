@@ -1108,9 +1108,12 @@ request list.
   IndexedDB engines may keep replaced values (including the pre-lock room
   records) on disk until they compact their files.
 - **Offline pages.** The service worker (`src/service-worker.js`) keeps
-  the build's files in a per-version cache and the last 20 pages visited in
-  `mindline-pages-<version>` (path only, no fragment; a room's page is its
-  server-rendered shell, nothing from the conversation). Pages are fetched
+  the build's files in a per-version cache and up to 20 pages in
+  `mindline-pages-<version>` (path only, no query or fragment; a room's page is
+  its server-rendered shell, nothing from the conversation). On first visits
+  and client-side navigation, the open room fetches its missing shell once
+  the worker is ready (waiting up to one minute), without a query, fragment
+  or referrer. Pages are fetched
   network-first, so updates arrive as without a worker; the cache answers
   only when the network fails. Only a page of the worker's own build is
   kept (the `x-mindline-build` response header), so an offline page never

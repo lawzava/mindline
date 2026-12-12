@@ -3,6 +3,7 @@ import {
 	cleanup,
 	createRoom,
 	createSecondContext,
+	goToLandingPage,
 	joinRoom,
 	keyFragmentFor,
 	sendMessage,
@@ -34,6 +35,26 @@ test('a waiting guest can update their name before approval', async ({ page, bro
 	} finally {
 		await cleanup(context);
 	}
+});
+
+test('room menu stays tappable while the failed copy toast is visible', async ({
+	page,
+	isMobile
+}) => {
+	await page.addInitScript(() => {
+		Object.defineProperty(navigator, 'clipboard', { value: undefined });
+		document.execCommand = () => false;
+	});
+	await goToLandingPage(page);
+	await page.getByTestId('create-room-btn').click();
+	await page.getByTestId('copy-room-btn').click();
+	const toast = page.locator('[data-sonner-toast]').filter({ hasText: 'Failed to copy link' });
+	await expect(toast).toBeInViewport({ ratio: 1 });
+	const menu = page.getByTestId('room-menu-btn');
+	if (isMobile) await menu.tap({ timeout: 1000 });
+	else await menu.click({ timeout: 1000 });
+	await expect(page.getByTestId('approval-toggle')).toBeVisible();
+	await expect(toast).toBeVisible();
 });
 
 test('copy warns about open access only when approval is off', async ({ page }) => {

@@ -3,7 +3,6 @@ import {
 	generateTestRoomId,
 	joinRoom,
 	sendMessage,
-	waitForMessage,
 	waitForP2PSync,
 	createSecondContext,
 	cleanup,
@@ -21,23 +20,19 @@ import {
 /** Record every outgoing v4 'msg' envelope's generation on the page. */
 async function hookSentGenerations(target: Page | BrowserContext): Promise<void> {
 	await target.addInitScript(() => {
-		// eslint-disable-next-line @typescript-eslint/no-explicit-any
 		(window as any).__sentG = [];
 		const originalSend = RTCDataChannel.prototype.send;
-		// eslint-disable-next-line @typescript-eslint/no-explicit-any
 		(RTCDataChannel.prototype as any).send = function (data: unknown) {
 			try {
 				if (typeof data === 'string') {
 					const parsed = JSON.parse(data);
 					if (parsed?.v === 4 && parsed?.t === 'msg' && typeof parsed.g === 'number') {
-						// eslint-disable-next-line @typescript-eslint/no-explicit-any
 						(window as any).__sentG.push(parsed.g);
 					}
 				}
 			} catch {
 				/* binary frames and non-JSON payloads */
 			}
-			// eslint-disable-next-line @typescript-eslint/no-explicit-any
 			return originalSend.call(this, data as any);
 		};
 	});
@@ -45,7 +40,6 @@ async function hookSentGenerations(target: Page | BrowserContext): Promise<void>
 
 async function lastSentGeneration(page: Page): Promise<number> {
 	return page.evaluate(() => {
-		// eslint-disable-next-line @typescript-eslint/no-explicit-any
 		const sent = ((window as any).__sentG || []) as number[];
 		return sent.length ? sent[sent.length - 1] : -1;
 	});
@@ -63,7 +57,6 @@ async function waitForGenerationBump(page: Page, label: string): Promise<number>
 }
 
 const brokenWebRTC = () => {
-	// eslint-disable-next-line @typescript-eslint/no-explicit-any
 	(window as any).RTCPeerConnection = class BrokenRTCPeerConnection {
 		constructor() {
 			throw new Error('WebRTC disabled for ratchet relay test');

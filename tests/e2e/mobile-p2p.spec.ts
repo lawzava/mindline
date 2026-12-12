@@ -1,4 +1,4 @@
-import { test, expect, type BrowserContext } from '@playwright/test';
+import { test, expect } from '@playwright/test';
 import { keyFragmentFor } from './helpers/test-utils';
 
 test.describe('Mobile P2P Connection Lifecycle', () => {

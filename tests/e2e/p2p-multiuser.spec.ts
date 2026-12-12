@@ -7,7 +7,6 @@ import {
 	waitForP2PSync,
 	createSecondContext,
 	cleanup,
-	createRoom,
 	getMessageCount,
 	waitForPeersConnected
 } from './helpers/test-utils';
@@ -299,17 +298,9 @@ test.describe('P2P Multi-User Messaging', () => {
 			pageB.locator('[data-testid="message-list"]').getByText('Original content')
 		).toBeVisible({ timeout: 10000 });
 
-		// Skip edit test if actions not available (touch device)
 		const message = page.locator('[data-testid="message-bubble"]').first();
 		await message.hover();
-		const menuButton = message.getByLabel('Message options');
-		try {
-			await expect(menuButton).toBeAttached({ timeout: 2000 });
-		} catch {
-			await cleanup(contextB);
-			test.skip();
-			return;
-		}
+		const menuButton = message.getByRole('button', { name: 'Message options' }).first();
 
 		// User A edits the message
 		await menuButton.click({ force: true });
@@ -360,17 +351,9 @@ test.describe('P2P Multi-User Messaging', () => {
 			pageB.locator('[data-testid="message-list"]').getByText('Will be deleted')
 		).toBeVisible({ timeout: 10000 });
 
-		// Skip delete test if actions not available
 		const message = page.locator('[data-testid="message-bubble"]').first();
 		await message.hover();
-		const menuButton = message.getByLabel('Message options');
-		try {
-			await expect(menuButton).toBeAttached({ timeout: 2000 });
-		} catch {
-			await cleanup(contextB);
-			test.skip();
-			return;
-		}
+		const menuButton = message.getByRole('button', { name: 'Message options' }).first();
 
 		// User A deletes the message
 		await menuButton.click({ force: true });
@@ -419,14 +402,7 @@ test.describe('P2P Multi-User Messaging', () => {
 		// Check if emoji picker is available
 		const message = page.locator('[data-testid="message-bubble"]').first();
 		await message.hover();
-		const emojiButton = message.getByLabel('Add reaction');
-		try {
-			await expect(emojiButton).toBeAttached({ timeout: 2000 });
-		} catch {
-			await cleanup(contextB);
-			test.skip();
-			return;
-		}
+		const emojiButton = message.getByRole('button', { name: 'Add reaction' }).first();
 
 		// User A adds a reaction
 		await emojiButton.click({ force: true });

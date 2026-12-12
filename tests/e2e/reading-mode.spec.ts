@@ -15,6 +15,32 @@ test.describe('Reading mode', () => {
 		await hydrated(page);
 	});
 
+	test('reading controls work without native popover handling', async ({ page }) => {
+		const trigger = page.getByTestId('reading-settings-btn');
+		const panel = page.getByTestId('reading-settings');
+		// Treat popover attributes as inert, as in older browsers.
+		await page.evaluate(() => {
+			document.querySelector('[data-testid="reading-settings"]')?.removeAttribute('popover');
+			document
+				.querySelector('[data-testid="reading-settings-btn"]')
+				?.removeAttribute('popovertarget');
+		});
+		await expect(panel).toBeHidden();
+		await trigger.press('Enter');
+		await expect(page.getByTestId('reading-size-default')).toBeFocused();
+		await page.keyboard.press('ArrowRight');
+		await expect(page.getByTestId('reading-size-large')).toBeChecked();
+		await page.keyboard.press('Tab');
+		await expect(page.getByTestId('reading-contrast')).toBeFocused();
+		await page.keyboard.press('Escape');
+		await expect(panel).toBeHidden();
+		await expect(trigger).toBeFocused();
+		await trigger.press('Space');
+		await expect(page.getByTestId('reading-size-large')).toBeFocused();
+		await page.getByRole('button', { name: 'Toggle theme' }).click();
+		await expect(panel).toBeHidden();
+	});
+
 	test('large text and high contrast apply to the root and survive a reload', async ({ page }) => {
 		const html = page.locator('html');
 		await expect(html).not.toHaveAttribute('data-reading', /.*/);

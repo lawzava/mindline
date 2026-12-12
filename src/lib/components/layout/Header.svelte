@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { resolve } from '$app/paths';
 	import { Button } from '$lib/components/ui/button';
 	import { Sun, Moon } from 'lucide-svelte';
 	import { toggleMode, mode } from 'mode-watcher';
@@ -8,7 +9,7 @@
 <header class="elevate-bar border-b border-border bg-background">
 	<div class="mx-auto flex h-14 max-w-4xl items-center justify-between px-4">
 		<a
-			href="/"
+			href={resolve('/')}
 			class="flex items-center gap-2 rounded-md outline-ring/50"
 			aria-label="Mindline home"
 		>

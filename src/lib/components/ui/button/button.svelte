@@ -1,6 +1,7 @@
 <script lang="ts" module>
 	import { cn, type WithElementRef } from '$lib/utils.js';
 	import type { HTMLAnchorAttributes, HTMLButtonAttributes } from 'svelte/elements';
+	import type { Pathname } from '$app/types';
 	import { type VariantProps, tv } from 'tailwind-variants';
 
 	export const buttonVariants = tv({
@@ -42,6 +43,8 @@
 </script>
 
 <script lang="ts">
+	import { resolve } from '$app/paths';
+
 	let {
 		class: className,
 		variant = 'default',
@@ -53,6 +56,12 @@
 		children,
 		...restProps
 	}: ButtonProps = $props();
+
+	const linkProps: HTMLAnchorAttributes = $derived(
+		disabled
+			? { role: 'link', tabindex: -1, 'aria-disabled': true }
+			: { href: href?.startsWith('/') && !href.startsWith('//') ? resolve(href as Pathname) : href }
+	);
 </script>
 
 {#if href}
@@ -60,10 +69,7 @@
 		bind:this={ref}
 		data-slot="button"
 		class={cn(buttonVariants({ variant, size }), className)}
-		href={disabled ? undefined : href}
-		aria-disabled={disabled}
-		role={disabled ? 'link' : undefined}
-		tabindex={disabled ? -1 : undefined}
+		{...linkProps}
 		{...restProps}
 	>
 		{@render children?.()}

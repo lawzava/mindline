@@ -9,13 +9,19 @@ import {
 	initializeP2P,
 	disconnectP2P,
 	reconnectP2P,
+	setupPageLifecycleHandlers,
+	cleanupPageLifecycleHandlers,
+	setupVisibilityHandler,
+	cleanupVisibilityHandler,
+	setupNetworkHandler,
+	cleanupNetworkHandler,
 	broadcastTyping,
 	getP2PConnection
 } from '$lib/p2p/manager';
 import { user, connection as status } from '$lib/stores';
 
 vi.mock('$app/environment', () => ({ browser: false }));
-vi.mock('svelte-sonner', () => ({ toast: { error: vi.fn() } }));
+vi.mock('svelte-sonner', () => ({ toast: { error: vi.fn(), info: vi.fn() } }));
 
 class FakeChannel {
 	onclose: (() => void) | null = null;
@@ -132,6 +138,9 @@ describe('P2P peer callback lifecycle', () => {
 		await connecting;
 	});
 	afterEach(() => {
+		cleanupPageLifecycleHandlers();
+		cleanupVisibilityHandler();
+		cleanupNetworkHandler();
 		disconnectP2P();
 		vi.restoreAllMocks();
 		connection.disconnect();
@@ -182,6 +191,87 @@ describe('P2P peer callback lifecycle', () => {
 		await init;
 		return joined;
 	}
+
+	function setupOfflineRoom() {
+		setupManager();
+		const network = new EventTarget();
+		vi.stubGlobal('navigator', { onLine: false, connection: network });
+		vi.stubGlobal('window', Object.assign(new EventTarget(), { location: { hash: '' } }));
+		vi.stubGlobal('document', Object.assign(new EventTarget(), { visibilityState: 'visible' }));
+		return network;
+	}
+
+	function goOnline() {
+		Object.assign(navigator, { onLine: true });
+		window.dispatchEvent(new Event('online'));
+	}
+
+	test('online retries only the current failed room and overlapping triggers share one join', async () => {
+		const network = setupOfflineRoom();
+		const init = initializeP2P('room').catch((error) => error);
+		await vi.advanceTimersByTimeAsync(0);
+		const failed = FakeSocket.instance;
+		failed.close();
+		expect(await init).toBeInstanceOf(Error);
+		setupPageLifecycleHandlers('other');
+		goOnline();
+		await vi.advanceTimersByTimeAsync(0);
+		expect(FakeSocket.instance).toBe(failed);
+		setupPageLifecycleHandlers('room');
+		setupVisibilityHandler('room');
+		setupNetworkHandler('room');
+		goOnline();
+		await vi.advanceTimersByTimeAsync(0);
+		const retry = FakeSocket.instance;
+		expect(retry).not.toBe(failed);
+		goOnline();
+		document.dispatchEvent(new Event('visibilitychange'));
+		network.dispatchEvent(new Event('change'));
+		const manual = reconnectP2P();
+		await vi.advanceTimersByTimeAsync(1100);
+		expect(FakeSocket.instance).toBe(retry);
+		retry.joined();
+		await manual;
+		await vi.advanceTimersByTimeAsync(0);
+		expect(status.get().status).toBe('connected');
+		expect(CryptoSession.create).toHaveBeenCalledTimes(2);
+	});
+
+	test('online during an offline join waits for failure before retrying', async () => {
+		setupOfflineRoom();
+		const init = initializeP2P('room').catch((error) => error);
+		await vi.advanceTimersByTimeAsync(0);
+		const pending = FakeSocket.instance;
+		goOnline();
+		await vi.advanceTimersByTimeAsync(0);
+		expect(FakeSocket.instance).toBe(pending);
+		pending.close();
+		await vi.advanceTimersByTimeAsync(0);
+		expect(FakeSocket.instance).not.toBe(pending);
+		FakeSocket.instance.joined();
+		await init;
+		expect(status.get().status).toBe('connected');
+	});
+
+	test.each(['leave', 'cleanup', 'rejection'])(
+		'online cannot revive a room after %s',
+		async (reason) => {
+			setupOfflineRoom();
+			const init = initializeP2P('room').catch((error) => error);
+			await vi.advanceTimersByTimeAsync(0);
+			const failed = FakeSocket.instance;
+			if (reason === 'rejection') await failed.receive({ type: 'error', message: 'Room is full.' });
+			else failed.close();
+			expect(await init).toBeInstanceOf(Error);
+			setupPageLifecycleHandlers('room');
+			if (reason === 'leave') disconnectP2P();
+			if (reason === 'cleanup') cleanupPageLifecycleHandlers();
+			goOnline();
+			await vi.advanceTimersByTimeAsync(0);
+			expect(FakeSocket.instance).toBe(failed);
+			expect(CryptoSession.create).toHaveBeenCalledOnce();
+		}
+	);
 
 	test('explicit retry keeps initial options and cannot revive a left room', async () => {
 		setupManager();

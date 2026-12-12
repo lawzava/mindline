@@ -45,6 +45,32 @@ test.skip(
 	'virtual authenticator is Chromium-only'
 );
 
+test('Escape returns focus from both passkey confirmations without confirming', async ({
+	page
+}) => {
+	await addPasskeyDevice(page);
+	await page.goto('/');
+	const lock = page.getByTestId('lock-on-btn');
+	const lost = page.getByRole('button', { name: 'Lost the passkey?' });
+	for (const [trigger, name] of [
+		[lock, 'Lock Mindline with a passkey?'],
+		[lost, 'Remove every room from this device?']
+	] as const) {
+		await trigger.press('Enter');
+		const dialog = page.getByRole('alertdialog', { name });
+		await expect(dialog.getByRole('button', { name: 'Cancel' })).toBeFocused();
+		await page.keyboard.press('Escape');
+		await expect(dialog).toBeHidden();
+		await expect(trigger).toBeFocused();
+		if (trigger === lock) {
+			await lock.press('Enter');
+			await page.getByTestId('lock-confirm-btn').click();
+			await expect(page.getByTestId('lock-status')).toBeVisible();
+			await page.reload();
+		}
+	}
+});
+
 test('a passkey locks every room on the device until it is used again', async ({ page }) => {
 	await addPasskeyDevice(page);
 	const roomId = await createRoom(page);

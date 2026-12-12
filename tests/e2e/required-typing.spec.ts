@@ -16,13 +16,10 @@ import {
  */
 
 const WIRE_HOOK = () => {
-	// eslint-disable-next-line @typescript-eslint/no-explicit-any
 	(window as any).__wireFrames = [];
 	const originalSend = RTCDataChannel.prototype.send;
-	// eslint-disable-next-line @typescript-eslint/no-explicit-any
 	(RTCDataChannel.prototype as any).send = function (data: string | ArrayBuffer) {
 		try {
-			// eslint-disable-next-line @typescript-eslint/no-explicit-any
 			(window as any).__wireFrames.push({
 				label: this.label,
 				kind: typeof data,
@@ -31,13 +28,11 @@ const WIRE_HOOK = () => {
 		} catch {
 			/* instrumentation must never break the app */
 		}
-		// eslint-disable-next-line @typescript-eslint/no-explicit-any
 		return (originalSend as any).call(this, data);
 	};
 };
 
 async function getWireFrames(page: Page): Promise<{ label: string; kind: string; text: string }[]> {
-	// eslint-disable-next-line @typescript-eslint/no-explicit-any
 	return page.evaluate(() => (window as any).__wireFrames ?? []);
 }
 
