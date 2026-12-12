@@ -1,6 +1,6 @@
 import 'fake-indexeddb/auto';
 import { IDBFactory } from 'fake-indexeddb';
-import { beforeEach, describe, expect, test } from 'vitest';
+import { beforeEach, describe, expect, test, vi } from 'vitest';
 import {
 	clearRoomMessages,
 	loadRoomMessages,
@@ -132,6 +132,112 @@ beforeEach(() => {
 });
 
 describe('encrypted message storage', () => {
+	test('40 adjacent saves commit once, preserving disk, distinct IDs and last update', async () => {
+		const roomId = uniqueRoom();
+		await seedKeys(roomId);
+		const disk = makeMessage({ room_id: roomId });
+		await saveRoomMessages(roomId, [disk]);
+		let committed = false;
+		const original = IDBObjectStore.prototype.put;
+		const put = vi.spyOn(IDBObjectStore.prototype, 'put').mockImplementation(function (
+			this: IDBObjectStore,
+			value,
+			key
+		) {
+			this.transaction.addEventListener('complete', () => {
+				committed = true;
+			});
+			return original.call(this, value, key);
+		});
+		try {
+			const saves = Array.from({ length: 40 }, (_, i) =>
+				saveRoomMessages(roomId, [
+					makeMessage({ room_id: roomId, id: `m${i}` }),
+					makeMessage({ room_id: roomId, id: 'common', content: String(i) })
+				])
+			);
+			await Promise.race(saves);
+			expect(committed).toBe(true);
+			await Promise.all(saves);
+			expect(put).toHaveBeenCalledTimes(1);
+			const loaded = await loadRoomMessages(roomId);
+			expect(loaded).toHaveLength(42);
+			expect(loaded).toContainEqual(disk);
+			expect(loaded.find((m) => m.id === 'common')?.content).toBe('39');
+		} finally {
+			put.mockRestore();
+		}
+	});
+
+	test('load and clear each close the queued batch', async () => {
+		const roomId = uniqueRoom();
+		await seedKeys(roomId);
+		const first = makeMessage({ room_id: roomId });
+		const last = makeMessage({ room_id: roomId });
+		const before = saveRoomMessages(roomId, [first]);
+		const observed = loadRoomMessages(roomId);
+		const middle = saveRoomMessages(roomId, [{ ...first, content: 'later' }]);
+		const clear = clearRoomMessages(roomId);
+		const after = saveRoomMessages(roomId, [last]);
+		await Promise.all([before, middle, clear, after]);
+		expect(await observed).toEqual([first]);
+		expect(await loadRoomMessages(roomId)).toEqual([last]);
+	});
+
+	test('writes arriving during a commit form a second batch that reads that commit', async () => {
+		const roomId = uniqueRoom();
+		await seedKeys(roomId);
+		const first = makeMessage({ room_id: roomId, timestamp: 1 });
+		const later = [
+			makeMessage({ room_id: roomId, timestamp: 2 }),
+			makeMessage({ room_id: roomId, timestamp: 3 })
+		];
+		const queued: Promise<void>[] = [];
+		const original = IDBObjectStore.prototype.put;
+		const put = vi.spyOn(IDBObjectStore.prototype, 'put').mockImplementationOnce(function (
+			this: IDBObjectStore,
+			value,
+			key
+		) {
+			for (const msg of later) queued.push(saveRoomMessages(roomId, [msg]));
+			return original.call(this, value, key);
+		});
+		try {
+			await saveRoomMessages(roomId, [first]);
+			await Promise.all(queued);
+			expect(put).toHaveBeenCalledTimes(2);
+			expect(await loadRoomMessages(roomId)).toEqual([first, ...later]);
+		} finally {
+			put.mockRestore();
+		}
+	});
+
+	test('even a superseded expired attachment is removed before saves settle', async () => {
+		const roomId = uniqueRoom();
+		const keys = await seedKeys(roomId);
+		await putBlob(keys, roomId, 'gone', new Uint8Array([1]), 'image/png');
+		const expired = makeMessage({
+			room_id: roomId,
+			timestamp: 1,
+			ttl: 30000,
+			attachment: {
+				transferId: 'gone',
+				kind: 'image',
+				name: 'file',
+				mime: 'image/png',
+				size: 1,
+				state: 'ready'
+			}
+		});
+		const newer = makeMessage({ room_id: roomId, id: expired.id });
+		const first = saveRoomMessages(roomId, [expired]);
+		const second = saveRoomMessages(roomId, [newer]);
+		await first;
+		expect(await getBlob(keys, roomId, 'gone')).toBeNull();
+		await second;
+		expect(await loadRoomMessages(roomId)).toEqual([newer]);
+	});
+
 	test('round-trips messages sorted by timestamp', async () => {
 		const roomId = uniqueRoom();
 		await seedKeys(roomId);

@@ -3,7 +3,7 @@
  * High-level API for P2P lifecycle orchestration
  */
 
-import { P2PConnection } from './connection';
+import { JoinRejectedError, P2PConnection } from './connection';
 import { CryptoSession } from './crypto-session';
 import { ROTATION, rotationDue, shouldMint } from './rekey-policy';
 import { RekeyScheduler } from './rekey-scheduler';
@@ -41,10 +41,10 @@ import type {
 	DeleteMessage,
 	ReactionMessage,
 	UserConnectedMessage,
-	SyncRequestMessage,
 	PeerTransport
 } from './types';
-import { AdmissionController, resetAdmission } from './admission';
+import { buildSyncRequest } from './sync';
+import { admission, AdmissionController, resetAdmission } from './admission';
 import { get } from 'svelte/store';
 
 /** Thrown when the URL has no key fragment and no stored keys exist. */
@@ -60,14 +60,19 @@ let p2pConnection: P2PConnection | null = null;
 let cryptoSession: CryptoSession | null = null;
 let mediaEngine: MediaTransferEngine | null = null;
 let admissionCtl: AdmissionController | null = null;
-let reconnectAttempts = 0;
-let reconnectInterval: ReturnType<typeof setInterval> | null = null;
-let lastP2PConfig: Partial<P2PConfig> | undefined = undefined;
+let lifetime: AbortController | null = null;
+let retryTimer: ReturnType<typeof setTimeout> | null = null;
+let repairing = false;
+let joinRejected = false;
+let failedInit: { roomId: string; config?: Partial<P2PConfig> } | null = null;
+let clearRepeat: ReturnType<typeof setTimeout> | null = null;
+let draftTimer: ReturnType<typeof setTimeout> | null = null;
+let pendingDraft: string | null = null;
+let lastDraftAt = 0;
 
 const MAX_RECONNECT_ATTEMPTS = 7;
 const BASE_RECONNECT_DELAY = 1000;
 const MAX_RECONNECT_DELAY = 30000;
-const DISCONNECT_CLEANUP_DELAY = 500; // Wait for WebSocket to fully close
 
 // Lifecycle handler state
 let visibilityHandler: (() => void) | null = null;
@@ -76,19 +81,12 @@ let pageLifecycleCleanup: (() => void) | null = null;
 let lastHiddenTime: number = 0;
 const STALE_CONNECTION_THRESHOLD = 30000; // 30 seconds - reconnect if hidden longer
 
-// Prevent concurrent disconnect/connect operations
-let isDisconnecting = false;
-let disconnectPromise: Promise<void> | null = null;
-let isInitializing = false;
-let currentInitRoomId: string | null = null;
-
 // Generation ratchet triggers (PROTOCOL.md §1.4): join/leave events are
 // debounced into one mint decision; the lowest-deviceId direct member
 // mints, everyone else arms a fallback in case the designated minter is
 // gone. Concurrent mints converge by (g, gid) regardless. The timer state
 // machine lives in RekeyScheduler so its hygiene is testable; its deps
-// read the module state at fire time, which is safe only because BOTH
-// disconnect paths call clearRekeyState().
+// read the module state at fire time, so teardown calls clearRekeyState().
 let rekeyChannel: BroadcastChannel | null = null;
 const REKEY_DEBOUNCE_MS = 2000;
 const REKEY_FALLBACK_MS = 6000;
@@ -107,7 +105,7 @@ function startRotation(maxAgeMs: number): void {
 	generationStartedAt = Date.now();
 	messagesInGeneration = 0;
 	rotationTimer = setInterval(() => {
-		if (isDisconnecting || !cryptoSession || !p2pConnection) return;
+		if (!lifetime || !cryptoSession || !p2pConnection) return;
 		if (memberPeers().filter((id) => p2pConnection!.getDirectPeers().includes(id)).length === 0) {
 			return;
 		}
@@ -125,11 +123,12 @@ function stopRotation(): void {
 }
 
 function scheduleRekey(): void {
-	if (isDisconnecting || !cryptoSession || !p2pConnection) return;
+	if (!lifetime || !cryptoSession || !p2pConnection) return;
+	const { signal } = lifetime;
 	rekeyScheduler.schedule({
 		generation: () => cryptoSession?.generation ?? { g: -1, gid: '' },
 		shouldMint: () =>
-			!isDisconnecting &&
+			!signal.aborted &&
 			cryptoSession !== null &&
 			p2pConnection !== null &&
 			// Members only: a waiting device must not be the designated minter (§3.8).
@@ -138,7 +137,7 @@ function scheduleRekey(): void {
 				p2pConnection.getDirectPeers().filter((id) => admissionCtl?.isAdmitted(id) ?? true)
 			),
 		mint: () => {
-			if (!isDisconnecting) void mintAndBroadcast();
+			if (!signal.aborted) void mintAndBroadcast();
 		}
 	});
 }
@@ -167,29 +166,23 @@ function clearRekeyState(): void {
  */
 export async function initializeP2P(roomId: string, config?: Partial<P2PConfig>): Promise<void> {
 	console.log('[P2P Manager] Initializing P2P for room:', roomId);
-	lastP2PConfig = config;
-
-	// Prevent concurrent initialization for the same room
-	if (isInitializing && currentInitRoomId === roomId) {
-		console.log('[P2P Manager] Already initializing for this room, skipping duplicate call');
-		return;
+	if (lifetime) disconnectP2P();
+	failedInit = null;
+	lifetime = new AbortController();
+	const { signal } = lifetime;
+	try {
+		await startSession(roomId, signal, config);
+	} catch (error) {
+		if (signal.aborted) return;
+		const attemptedJoin = p2pConnection !== null;
+		disconnectP2P();
+		if (attemptedJoin) failedInit = { roomId, config };
+		connection.setError(error instanceof Error ? error.message : 'Connection failed');
+		throw error;
 	}
+}
 
-	// Wait for any in-progress disconnect to complete
-	if (disconnectPromise) {
-		console.log('[P2P Manager] Waiting for previous disconnect to complete...');
-		await disconnectPromise;
-	}
-
-	// Mark as initializing
-	isInitializing = true;
-	currentInitRoomId = roomId;
-
-	// Disconnect existing connection if any
-	if (p2pConnection) {
-		await disconnectP2PAsync();
-	}
-
+async function startSession(roomId: string, signal: AbortSignal, config?: Partial<P2PConfig>) {
 	// Get user info from store
 	const userState = get(user);
 	if (!userState.initialized || !userState.id) {
@@ -199,31 +192,20 @@ export async function initializeP2P(roomId: string, config?: Partial<P2PConfig>)
 	connection.setStatus('connecting');
 
 	// Room crypto: fragment key from the URL, or previously stored keys.
-	if (!cryptoSession || cryptoSession.roomId !== roomId) {
-		// From the address bar, or handed over in memory on a locked device.
-		const fragmentKey =
-			(typeof window !== 'undefined' ? parseKeyFragment(window.location.hash) : null) ??
-			takeRoomKey(roomId);
-		try {
-			cryptoSession = await CryptoSession.create(roomId, fragmentKey);
-		} catch (error) {
-			isInitializing = false;
-			currentInitRoomId = null;
-			connection.setStatus('disconnected');
-			throw error;
-		}
-		if (!cryptoSession) {
-			isInitializing = false;
-			currentInitRoomId = null;
-			connection.setStatus('disconnected');
-			throw new NoRoomKeyError();
-		}
-	}
+	// From the address bar, or handed over in memory on a locked device.
+	const fragmentKey =
+		(typeof window !== 'undefined' ? parseKeyFragment(window.location.hash) : null) ??
+		takeRoomKey(roomId);
+	const session = await CryptoSession.create(roomId, fragmentKey);
+	if (signal.aborted) return;
+	if (!session) throw new NoRoomKeyError();
+	cryptoSession = session;
 
 	// Generation ratchet plumbing (§1.4): surface changes to the UI store,
 	// notify sibling tabs, and pick up their changes.
 	connection.setGeneration(cryptoSession.generation.g, cryptoSession.generation.gid);
 	cryptoSession.onGenerationChange((g, gid) => {
+		if (signal.aborted) return;
 		connection.setGeneration(g, gid);
 		generationStartedAt = Date.now();
 		messagesInGeneration = 0;
@@ -238,35 +220,55 @@ export async function initializeP2P(roomId: string, config?: Partial<P2PConfig>)
 		rekeyChannel = new BroadcastChannel('mindline_rekey');
 		rekeyChannel.onmessage = (event: MessageEvent) => {
 			const data = event.data as { roomId?: string } | undefined;
-			if (data?.roomId === roomId) void cryptoSession?.refreshFromStore();
+			if (!signal.aborted && data?.roomId === roomId) void session.refreshFromStore();
 		};
 	}
 
 	// Create connection
-	p2pConnection = new P2PConnection(cryptoSession, config, () => get(user).name);
+	const conn = new P2PConnection(session, config, () => get(user).name);
+	p2pConnection = conn;
 
 	// Set up the sendToPeer function for handlers
-	setSendToPeerFn(p2pConnection.sendToPeer.bind(p2pConnection));
+	setSendToPeerFn((peer, message) => {
+		if (message.type === 'sync-response' && !directMember(conn, peer)) return;
+		return conn.sendToPeer(peer, message);
+	});
 	setSelfDeviceFn(() => cryptoSession?.deviceId ?? null);
 
 	// Admission (PROTOCOL.md §3.8): who is let in. The connection gates every
 	// outbound path on it; inbound bodies from waiting devices are dropped here.
-	const admitSession = cryptoSession;
 	const ctl = new AdmissionController({
+		signal,
+		onMembershipChange: (selfIn, admitted) => {
+			for (const id of connection.get().peers) {
+				if (!selfIn || !admitted(id)) forgetPeer(id);
+			}
+		},
 		roomId,
-		deviceId: admitSession.deviceId,
-		sign: (fields) => admitSession.rosterOp(fields),
-		vouch: (fields) => admitSession.voucher(fields),
+		deviceId: session.deviceId,
+		sign: (fields) => session.rosterOp(fields),
+		vouch: (fields) => session.voucher(fields),
 		conn: p2pConnection,
-		onAdmitted: (peerId, transport) => welcomePeer(peerId, transport, roomId),
-		onSelfAdmitted: (by) => setTimeout(() => requestSyncFrom(by, roomId), 300),
+		onAdmitted: (peerId, transport) => {
+			if (!signal.aborted) welcomePeer(peerId, transport, roomId);
+		},
+		onSelfAdmitted: (by) =>
+			setTimeout(() => {
+				if (!signal.aborted) void requestSyncFrom(by, roomId);
+			}, 300),
 		// Not debounced: after a membership change the next generation must
 		// postdate it on every member (§3.8); concurrent mints converge (§1.4).
-		rekey: () => void mintAndBroadcast()
+		rekey: () => {
+			if (!signal.aborted) void mintAndBroadcast();
+		}
 	});
 	admissionCtl = ctl;
 	await ctl.load();
-	p2pConnection.setAdmission((deviceId) => ctl.isAdmitted(deviceId));
+	if (signal.aborted) return;
+	p2pConnection.setAdmission(
+		(id) => ctl.isAdmitted(id),
+		(id, name) => ctl.renameWaitingPeer(id, name)
+	);
 	p2pConnection.setChains(() => ctl.chainsOn);
 	startRotation(config?.rotationMaxAgeMs ?? ROTATION.maxAgeMs);
 
@@ -278,39 +280,37 @@ export async function initializeP2P(roomId: string, config?: Partial<P2PConfig>)
 		}
 		if (!ctl.isAdmitted(peerId)) return;
 		if (message.type === 'chat') messagesInGeneration++;
-		routeP2PMessage(message, peerId);
+		void routeP2PMessage(message, peerId);
 	});
 
 	p2pConnection.onPeerConnected((peerId, transport) => {
 		console.log('[P2P Manager] Peer connected:', peerId, `(${transport})`);
-		const name = admitSession.peerName(peerId) ?? 'Someone';
+		const name = session.peerName(peerId) ?? 'Someone';
 		void ctl.onVerifiedPeer(peerId, name, transport).then((member) => {
-			if (member && admissionCtl === ctl) welcomePeer(peerId, transport, roomId);
+			if (signal.aborted) return;
+			if (!conn.getConnectedPeers().includes(peerId)) ctl.onPeerGone(peerId);
+			else if (member) welcomePeer(peerId, transport, roomId);
 		});
 	});
 
 	p2pConnection.onPeerDisconnected((peerId) => {
 		console.log('[P2P Manager] Peer disconnected:', peerId);
-		const wasMember = ctl.isAdmitted(peerId);
 		ctl.onPeerGone(peerId);
 		// A device that was only waiting at the door never joined.
-		if (!wasMember) return;
+		if (!connection.get().peers.has(peerId)) return;
 
 		// Get peer name before removing (for friendly notification)
 		const peerName = connection.getPeerName(peerId);
 
-		connection.removePeer(peerId);
-		drafts.clearDraft(peerId);
-
-		// Update delivery tracking - adjust totals for this peer
-		delivery.handlePeerDisconnect(peerId);
+		forgetPeer(peerId);
+		if (!conn.isWebSocketConnected() && !conn.hasLivePeers()) connection.setStatus('disconnected');
 
 		// Emit toast notification with name if available. A reconnect rebuilds
 		// still-present peers via removePeerConnectionOnly (no disconnect fired),
 		// so this only runs for peers who genuinely left — safe to always announce.
 		const displayName = peerName || `Peer ${peerId.slice(0, 8)}...`;
 		// Our own teardown closes every peer; that is not them leaving.
-		if (!isDisconnecting) emitToast('peer-left', `${displayName} left the room`);
+		if (!signal.aborted) emitToast('peer-left', `${displayName} left the room`);
 
 		// §1.4 trigger (b): a member left — rotate the generation so a
 		// departed device's retained keys stop reading future captures.
@@ -327,15 +327,17 @@ export async function initializeP2P(roomId: string, config?: Partial<P2PConfig>)
 	p2pConnection.onNewcomer(() => scheduleRekey());
 
 	// Media transfers (PROTOCOL.md §5)
-	const conn = p2pConnection;
-	const session = cryptoSession;
 	mediaEngine = new MediaTransferEngine({
 		session,
 		roomId,
-		sendControl: (peerDeviceId, message) => conn.sendToPeer(peerDeviceId, message),
+		// Offers go out once the corresponding stored message is signed below.
+		sendControl: (peerDeviceId, message) => {
+			if (message.type !== 'media-offer') void conn.sendToPeer(peerDeviceId, message);
+		},
 		openChannel: (peerDeviceId, label) => conn.openMediaChannel(peerDeviceId, label),
 		events: {
 			onProgress: (progress) => {
+				if (signal.aborted) return;
 				transfers.setProgress(progress);
 				if (progress.status === 'offered') {
 					const pending = mediaEngine?.pendingConsent.get(progress.transferId);
@@ -346,6 +348,7 @@ export async function initializeP2P(roomId: string, config?: Partial<P2PConfig>)
 				}
 			},
 			onReceived: (offer) => {
+				if (signal.aborted) return;
 				// Use the session room, not the offer's self-asserted roomId.
 				const targetRoomId = roomId;
 				const existing = messages.getMessage(targetRoomId, offer.messageId);
@@ -362,6 +365,7 @@ export async function initializeP2P(roomId: string, config?: Partial<P2PConfig>)
 				}
 			},
 			onAborted: (transferId, reason) => {
+				if (signal.aborted) return;
 				transfers.remove(transferId);
 				mediaConsent.remove(transferId);
 				const roomMessages = messages.getRoomMessages(roomId);
@@ -387,7 +391,7 @@ export async function initializeP2P(roomId: string, config?: Partial<P2PConfig>)
 
 		// Don't trigger reconnection if we're intentionally disconnecting
 		// This prevents infinite reconnection loops when switching rooms
-		if (isDisconnecting) {
+		if (signal.aborted) {
 			console.log('[P2P Manager] Ignoring connection loss during intentional disconnect');
 			return;
 		}
@@ -398,25 +402,19 @@ export async function initializeP2P(roomId: string, config?: Partial<P2PConfig>)
 		} else {
 			connection.setStatus('disconnected');
 		}
-		startReconnection(roomId, config);
+		startReconnection(conn);
 	});
 
 	// Connect
-	try {
-		await p2pConnection.connect();
-		connection.setStatus('connected');
-		reconnectAttempts = 0;
-		console.log('[P2P Manager] Connected successfully');
-	} catch (error) {
-		const errorMessage = error instanceof Error ? error.message : 'Connection failed';
-		console.error('[P2P Manager] Connection failed:', errorMessage);
-		connection.setError(errorMessage);
-		throw error;
-	} finally {
-		// Clear initialization flag
-		isInitializing = false;
-		currentInitRoomId = null;
-	}
+	await conn.connect();
+	if (!signal.aborted && conn.isWebSocketConnected()) connection.setStatus('connected');
+}
+
+function forgetPeer(peerId: string) {
+	if (connection.get().sync.syncingWithPeer === peerId) connection.endSync();
+	connection.removePeer(peerId);
+	drafts.clearDraft(peerId);
+	delivery.handlePeerDisconnect(peerId);
 }
 
 /**
@@ -425,15 +423,19 @@ export async function initializeP2P(roomId: string, config?: Partial<P2PConfig>)
 export function disconnectP2P(): void {
 	console.log('[P2P Manager] Disconnecting (sync)');
 
-	// Mark as disconnecting
-	isDisconnecting = true;
+	failedInit = null;
+	lifetime?.abort();
+	lifetime = null;
+	cancelDraft();
+	lastDraftAt = 0;
+	signedSendTail = Promise.resolve();
 	clearRekeyState();
 	mediaEngine?.destroy();
 
-	if (reconnectInterval) {
-		clearInterval(reconnectInterval);
-		reconnectInterval = null;
-	}
+	if (retryTimer) clearTimeout(retryTimer);
+	retryTimer = null;
+	repairing = false;
+	joinRejected = false;
 
 	if (p2pConnection) {
 		p2pConnection.disconnect();
@@ -442,6 +444,7 @@ export function disconnectP2P(): void {
 	cryptoSession = null;
 	admissionCtl = null;
 	resetAdmission();
+	setSendToPeerFn(null);
 	mediaEngine = null;
 	setMediaControlFn(null);
 	transfers.clear();
@@ -449,62 +452,7 @@ export function disconnectP2P(): void {
 
 	connection.reset();
 	drafts.clearAll();
-
-	// Reset flag after short delay
-	setTimeout(() => {
-		isDisconnecting = false;
-	}, DISCONNECT_CLEANUP_DELAY);
-}
-
-/**
- * Disconnect from P2P network (async version with proper cleanup wait)
- */
-async function disconnectP2PAsync(): Promise<void> {
-	console.log('[P2P Manager] Disconnecting (async)');
-
-	// Prevent concurrent disconnects
-	if (isDisconnecting && disconnectPromise) {
-		return disconnectPromise;
-	}
-
-	isDisconnecting = true;
-
-	disconnectPromise = new Promise<void>((resolve) => {
-		// Without this, a pending rekey debounce/fallback (and its baseline)
-		// from the room being left survives the switch and suppresses the
-		// next room's rekey (stale baseline + occupied fallback slot).
-		clearRekeyState();
-		mediaEngine?.destroy();
-		mediaEngine = null;
-		admissionCtl = null;
-		resetAdmission();
-		setMediaControlFn(null);
-		transfers.clear();
-		mediaConsent.clear();
-
-		if (reconnectInterval) {
-			clearInterval(reconnectInterval);
-			reconnectInterval = null;
-		}
-
-		if (p2pConnection) {
-			p2pConnection.disconnect();
-			p2pConnection = null;
-		}
-
-		connection.reset();
-		drafts.clearAll();
-
-		// Wait for WebSocket and peer connections to fully close
-		setTimeout(() => {
-			isDisconnecting = false;
-			disconnectPromise = null;
-			console.log('[P2P Manager] Disconnect cleanup complete');
-			resolve();
-		}, DISCONNECT_CLEANUP_DELAY);
-	});
-
-	return disconnectPromise;
+	delivery.clear();
 }
 
 /**
@@ -541,23 +489,25 @@ function signThenSend(
 	roomId: string,
 	messageId: string,
 	send: (origin: MessageOrigin | undefined, stored: Message) => void
-): void {
+): Promise<void> {
 	const session = cryptoSession;
 	signedSendTail = signedSendTail.then(async () => {
 		const stored = messages.getMessage(roomId, messageId);
-		if (!stored) return;
+		if (!stored || session !== cryptoSession) return;
 		let origin: MessageOrigin | undefined;
 		try {
 			origin = await session?.signMessage(stored);
 		} catch (error) {
 			console.warn('[P2P Manager] could not sign message:', error);
 		}
+		if (session !== cryptoSession) return;
 		if (origin) {
 			messages.updateMessage(roomId, messageId, { origin });
 			void saveRoomMessages(roomId, messages.getRoomMessages(roomId));
 		}
 		send(origin, stored);
 	});
+	return signedSendTail;
 }
 
 export function broadcastChat(content: string, messageId: string): void {
@@ -605,18 +555,54 @@ export function broadcastChat(content: string, messageId: string): void {
  * Broadcast a typing indicator
  */
 export function broadcastTyping(content: string): void {
+	if (!p2pConnection) return;
+	if (!content.trim()) {
+		cancelDraft();
+		sendDraft('');
+		// Older receivers can apply a late unordered edit after the reliable clear.
+		clearRepeat = setTimeout(() => {
+			clearRepeat = null;
+			sendDraft('');
+		}, 250);
+		return;
+	}
+	if (clearRepeat) clearTimeout(clearRepeat);
+	clearRepeat = null;
+	if (draftTimer) {
+		pendingDraft = content;
+		return;
+	}
+	sendDraft(content);
+	draftTimer = setTimeout(() => {
+		draftTimer = null;
+		const latest = pendingDraft;
+		pendingDraft = null;
+		if (latest !== null) broadcastTyping(latest);
+	}, 125);
+}
+
+function cancelDraft() {
+	if (clearRepeat) clearTimeout(clearRepeat);
+	clearRepeat = null;
+	if (draftTimer) clearTimeout(draftTimer);
+	draftTimer = null;
+	pendingDraft = null;
+}
+
+function sendDraft(content: string) {
 	const userState = get(user);
 
 	if (!p2pConnection || !userState.initialized) {
 		return;
 	}
 
+	lastDraftAt = Math.max(Date.now(), lastDraftAt + 1);
 	const message: TypingMessage = {
 		type: 'typing',
 		content,
 		senderId: userState.id,
 		senderName: userState.name,
-		timestamp: Date.now()
+		timestamp: lastDraftAt
 	};
 
 	p2pConnection.broadcast(message);
@@ -705,31 +691,25 @@ export function broadcastReaction(
 	p2pConnection.broadcast(message);
 }
 
-/**
- * Request message synchronization from peers
- */
-function requestSyncFrom(peerDeviceId: string, roomId: string): void {
-	if (!p2pConnection) {
-		return;
-	}
+function directMember(conn: P2PConnection, peer: string): boolean {
+	return (
+		conn === p2pConnection &&
+		conn.getDirectPeers().includes(peer) &&
+		(!admissionCtl || admissionCtl.isAdmitted(peer))
+	);
+}
 
+async function requestSyncFrom(peerDeviceId: string, roomId: string): Promise<void> {
+	const conn = p2pConnection;
+	if (!conn || !directMember(conn, peerDeviceId) || get(currentRoomId) !== roomId) return;
 	try {
-		const userState = get(user);
-
-		// Get stats from store
-		const roomMessages = messages.getRoomMessages(roomId);
-		const lastSync =
-			roomMessages.length > 0 ? Math.max(...roomMessages.map((m) => m.timestamp)) : 0;
-
-		const syncRequest: SyncRequestMessage = {
-			type: 'sync-request',
+		const syncRequest = await buildSyncRequest(
 			roomId,
-			lastSync,
-			messageCount: roomMessages.length,
-			requesterId: userState.id
-		};
-
-		p2pConnection.sendToPeer(peerDeviceId, syncRequest);
+			get(user).id,
+			messages.getRoomMessages(roomId)
+		);
+		if (!directMember(conn, peerDeviceId) || get(currentRoomId) !== roomId) return;
+		await conn.sendToPeer(peerDeviceId, syncRequest);
 		console.log('[P2P Manager] Sync requested from peer:', peerDeviceId);
 	} catch (error) {
 		console.error('[P2P Manager] Failed to request sync:', error);
@@ -738,6 +718,10 @@ function requestSyncFrom(peerDeviceId: string, roomId: string): void {
 
 /** Re-announce our display name to everyone connected (after a rename). */
 export function announceName(): void {
+	if (get(admission).self === 'waiting') {
+		p2pConnection?.refreshWaitingName();
+		return;
+	}
 	for (const peer of p2pConnection?.getConnectedPeers() ?? []) sendUserConnectedTo(peer);
 }
 
@@ -747,12 +731,19 @@ export function announceName(): void {
  * storms in heavy rooms (ported stability fix).
  */
 function welcomePeer(peerId: string, transport: PeerTransport, roomId: string): void {
+	const conn = p2pConnection;
+	if (!conn || !memberPeers().includes(peerId)) return;
 	connection.addPeer(peerId, cryptoSession?.peerName(peerId), transport);
 	sendUserConnectedTo(peerId);
 	// History never relays (§3.5): only direct peers can serve sync.
-	if (transport === 'direct') setTimeout(() => requestSyncFrom(peerId, roomId), 1000);
+	if (transport === 'direct')
+		setTimeout(() => {
+			if (conn === p2pConnection) void requestSyncFrom(peerId, roomId);
+		}, 1000);
 	// Re-announce in case the first one raced the channel opening
-	setTimeout(() => sendUserConnectedTo(peerId), 500);
+	setTimeout(() => {
+		if (conn === p2pConnection) sendUserConnectedTo(peerId);
+	}, 500);
 }
 
 /** Connected devices that are let in (§3.8). */
@@ -812,74 +803,42 @@ function sendUserConnectedTo(peerDeviceId: string): void {
 /**
  * Start reconnection with exponential backoff
  */
-function startReconnection(roomId: string, config?: Partial<P2PConfig>): void {
-	if (reconnectInterval || reconnectAttempts >= MAX_RECONNECT_ATTEMPTS) {
-		if (reconnectAttempts >= MAX_RECONNECT_ATTEMPTS) {
-			connection.setError('Max reconnection attempts reached');
-			connection.clearReconnection();
-			emitToast('error', 'Failed to reconnect after multiple attempts');
+function startReconnection(conn: P2PConnection, attempt = 1): void {
+	if (conn !== p2pConnection || retryTimer || repairing || joinRejected) return;
+	const delay = Math.min(BASE_RECONNECT_DELAY * 2 ** (attempt - 1), MAX_RECONNECT_DELAY);
+	connection.setReconnecting(true, attempt, delay);
+	retryTimer = setTimeout(() => {
+		retryTimer = null;
+		void repairSignaling(conn, attempt);
+	}, delay);
+}
+
+async function repairSignaling(conn: P2PConnection, attempt: number): Promise<boolean> {
+	if (conn !== p2pConnection || repairing || joinRejected) return false;
+	repairing = true;
+	try {
+		await conn.reconnectSignaling();
+		if (conn !== p2pConnection) return false;
+		if (!conn.isWebSocketConnected()) throw new Error('Signaling closed');
+		repairing = false;
+		connection.setStatus('connected');
+		connection.clearReconnection();
+		return true;
+	} catch (error) {
+		if (conn !== p2pConnection) return false;
+		repairing = false;
+		joinRejected = error instanceof JoinRejectedError;
+		if (!joinRejected && attempt < MAX_RECONNECT_ATTEMPTS) {
+			startReconnection(conn, attempt + 1);
+			return false;
 		}
-		return;
+		connection.clearReconnection();
+		const reason =
+			error instanceof JoinRejectedError ? error.message : 'Max reconnection attempts reached';
+		if (!conn.hasLivePeers()) connection.setError(reason);
+		emitToast('error', reason);
+		return false;
 	}
-
-	console.log('[P2P Manager] Starting reconnection with exponential backoff...');
-
-	const attemptReconnect = async () => {
-		if (reconnectAttempts >= MAX_RECONNECT_ATTEMPTS) {
-			if (reconnectInterval) {
-				clearTimeout(reconnectInterval);
-				reconnectInterval = null;
-			}
-			connection.setError('Max reconnection attempts reached');
-			connection.clearReconnection();
-			emitToast('error', 'Failed to reconnect after multiple attempts');
-			return;
-		}
-
-		reconnectAttempts++;
-
-		// Exponential backoff: 1s, 2s, 4s, 8s, 16s, 30s, 30s
-		const delay = Math.min(
-			BASE_RECONNECT_DELAY * Math.pow(2, reconnectAttempts - 1),
-			MAX_RECONNECT_DELAY
-		);
-		console.log(
-			`[P2P Manager] Reconnection attempt ${reconnectAttempts}/${MAX_RECONNECT_ATTEMPTS} in ${delay}ms`
-		);
-
-		// Update store with reconnection state (before waiting)
-		connection.setReconnecting(true, reconnectAttempts, delay);
-
-		await new Promise((r) => setTimeout(r, delay));
-
-		try {
-			// Signaling-only repair first: existing DataChannels stay up.
-			if (p2pConnection) {
-				await p2pConnection.reconnectSignaling();
-			} else {
-				await initializeP2P(roomId, config);
-			}
-			if (reconnectInterval) {
-				clearTimeout(reconnectInterval);
-				reconnectInterval = null;
-			}
-			connection.setStatus('connected');
-			connection.clearReconnection();
-			emitToast('success', 'Reconnected successfully');
-			console.log('[P2P Manager] Reconnection successful');
-		} catch (error) {
-			console.warn(`[P2P Manager] Reconnection attempt ${reconnectAttempts} failed:`, error);
-			// Schedule next attempt
-			if (reconnectAttempts < MAX_RECONNECT_ATTEMPTS) {
-				reconnectInterval = setTimeout(attemptReconnect, 0);
-			} else {
-				connection.clearReconnection();
-			}
-		}
-	};
-
-	// Start first attempt
-	reconnectInterval = setTimeout(attemptReconnect, 0);
 }
 
 /**
@@ -919,7 +878,8 @@ export async function sendMediaMessage(
 		thumbMime?: string;
 		duration?: number;
 		waveform?: number[];
-	}
+	},
+	replyTo?: string
 ): Promise<void> {
 	const userState = get(user);
 	const roomId = get(currentRoomId);
@@ -934,6 +894,7 @@ export async function sendMediaMessage(
 		throw new Error('Direct connection needed for files — the relay cannot carry media.');
 	}
 
+	const conn = p2pConnection;
 	const messageId = crypto.randomUUID();
 	const ttl = roomTimer(messages.getRoomMessages(roomId)) || undefined;
 	const offer = await mediaEngine.offer(
@@ -944,6 +905,7 @@ export async function sendMediaMessage(
 		messageId
 	);
 
+	if (conn !== p2pConnection) throw new Error('Room closed');
 	const message: Message = {
 		id: messageId,
 		sender_id: userState.id,
@@ -956,7 +918,7 @@ export async function sendMediaMessage(
 		edited: false,
 		edit_timestamp: null,
 		original_content: null,
-		reply_to: null,
+		reply_to: replyTo ?? null,
 		reactions: {},
 		mentions: [],
 		local_timestamp: Date.now(),
@@ -979,9 +941,10 @@ export async function sendMediaMessage(
 	};
 	messages.addMessage(roomId, message);
 	void saveRoomMessages(roomId, messages.getRoomMessages(roomId));
-	// The live offer is unsigned; the stored copy is signed so history this
-	// device serves later carries the author's signature.
-	signThenSend(roomId, messageId, () => {});
+	await signThenSend(roomId, messageId, (origin, stored) => {
+		const signed = { ...offer, origin, replyTo: stored.reply_to ?? undefined };
+		for (const id of directPeers) void conn.sendToPeer(id, signed);
+	});
 }
 
 /** Consent controls for large incoming transfers. */
@@ -1012,23 +975,27 @@ export function getConnectedPeerCount(): number {
 /**
  * Manually trigger reconnection
  */
-export async function reconnectP2P(): Promise<void> {
-	const roomId = get(currentRoomId);
-	if (!roomId) {
-		throw new Error('No room to reconnect to');
+export async function reconnectP2P(): Promise<boolean> {
+	if (failedInit) {
+		const { roomId, config } = failedInit;
+		const retry = initializeP2P(roomId, config);
+		const owner = lifetime;
+		try {
+			await retry;
+			return owner === lifetime && !!p2pConnection?.isWebSocketConnected();
+		} catch {
+			return false;
+		}
 	}
+	joinRejected = false;
+	return resumeSignaling();
+}
 
-	// Reset reconnect attempts
-	reconnectAttempts = 0;
-
-	// Clear any existing reconnection interval
-	if (reconnectInterval) {
-		clearInterval(reconnectInterval);
-		reconnectInterval = null;
-	}
-
-	// Attempt to reconnect
-	await initializeP2P(roomId, lastP2PConfig);
+async function resumeSignaling(): Promise<boolean> {
+	if (!p2pConnection || p2pConnection.isWebSocketConnected() || joinRejected) return false;
+	if (retryTimer) clearTimeout(retryTimer);
+	retryTimer = null;
+	return repairSignaling(p2pConnection, 1);
 }
 
 /**
@@ -1066,7 +1033,7 @@ export function setupVisibilityHandler(_roomId: string, _config?: Partial<P2PCon
 				);
 				emitToast('info', 'Reconnecting...');
 				try {
-					await reconnectP2P();
+					await resumeSignaling();
 				} catch (error) {
 					console.error('[P2P Manager] Reconnect after foreground failed:', error);
 				}
@@ -1075,7 +1042,7 @@ export function setupVisibilityHandler(_roomId: string, _config?: Partial<P2PCon
 				console.log('[P2P Manager] No active connections, triggering reconnect');
 				emitToast('info', 'Reconnecting...');
 				try {
-					await reconnectP2P();
+					await resumeSignaling();
 				} catch (error) {
 					console.error('[P2P Manager] Reconnect failed:', error);
 				}
@@ -1126,12 +1093,14 @@ export function setupNetworkHandler(_roomId: string, _config?: Partial<P2PConfig
 		});
 
 		// Give network a moment to stabilize
+		const owner = lifetime;
 		await new Promise((r) => setTimeout(r, 1000));
+		if (!owner || owner !== lifetime || joinRejected) return;
 
 		// Force reconnection on network change
 		emitToast('info', 'Network changed, reconnecting...');
 		try {
-			await reconnectP2P();
+			await resumeSignaling();
 		} catch (error) {
 			console.error('[P2P Manager] Reconnect after network change failed:', error);
 		}

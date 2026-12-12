@@ -119,7 +119,11 @@ export async function typeMessage(page: Page, text: string): Promise<void> {
 export async function joinRoom(page: Page, roomId: string): Promise<void> {
 	await throttleRoomNavigation();
 	await page.goto(`/${roomId}?fastConnect=true${keyFragmentFor(roomId)}`);
-	await waitForConnectionStatus(page);
+	// A join may stop at the admission screen, without a conversation.
+	const badge = page
+		.getByTestId('connection-status')
+		.filter({ hasText: /Connected|Local|Connecting|Reconnecting/ });
+	await expect(badge.or(page.getByTestId('admission-waiting'))).toBeVisible({ timeout: 15000 });
 }
 
 /**
@@ -177,15 +181,17 @@ export async function setupTwoUsers(
 	const contextB = await createSecondContext(browser);
 	const pageB = await contextB.newPage();
 
-	// User B joins the same room
+	// Newly created rooms require the host to approve each guest.
 	await joinRoom(pageB, roomId);
+	await existingPage
+		.getByTestId('admission-request')
+		.getByRole('button', { name: 'Let in' })
+		.click();
 
-	// Wait for both to be connected
-	await waitForConnectionStatus(existingPage);
-	await waitForConnectionStatus(pageB);
-
-	// Give time for P2P connection to establish (increased for test reliability)
-	await existingPage.waitForTimeout(3000);
+	// A socket alone does not establish that both people are in the room.
+	for (const member of [existingPage, pageB]) {
+		await expect(member.getByTestId('peer-count')).toHaveAttribute('data-peer-count', '1');
+	}
 
 	return { pageA: existingPage, pageB, roomId, contextB };
 }

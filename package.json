@@ -1,7 +1,7 @@
 {
   "name": "mindline",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.2.0",
   "type": "module",
   "description": "Private, end-to-end-encrypted, peer-to-peer chat where you see messages as they're typed — no accounts, no message servers, post-quantum key exchange.",
   "engines": {

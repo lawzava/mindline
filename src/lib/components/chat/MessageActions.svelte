@@ -5,7 +5,7 @@
 	import { MoreHorizontal, Pencil, Trash2 } from 'lucide-svelte';
 
 	interface Props {
-		onEdit: () => void;
+		onEdit?: () => void;
 		onDelete: () => void;
 	}
 
@@ -20,7 +20,7 @@
 				{...props}
 				variant="ghost"
 				size="icon"
-				class="h-7 w-7 opacity-0 group-hover:opacity-100 transition-opacity"
+				class="h-7 w-7 opacity-0 group-hover:opacity-100 focus-visible:opacity-100 transition-opacity"
 			>
 				<MoreHorizontal class="h-4 w-4" />
 				<span class="sr-only">Message options</span>
@@ -29,11 +29,13 @@
 	</DropdownMenu.Trigger>
 	<!-- collisionPadding keeps the menu off the viewport edge on narrow screens. -->
 	<DropdownMenu.Content align="end" class="w-40" collisionPadding={8}>
-		<DropdownMenu.Item onclick={onEdit} class="gap-2 cursor-pointer">
-			<Pencil class="h-4 w-4" />
-			<span>Edit</span>
-		</DropdownMenu.Item>
-		<DropdownMenu.Separator />
+		{#if onEdit}
+			<DropdownMenu.Item onclick={onEdit} class="gap-2 cursor-pointer">
+				<Pencil class="h-4 w-4" />
+				<span>Edit</span>
+			</DropdownMenu.Item>
+			<DropdownMenu.Separator />
+		{/if}
 		<DropdownMenu.Item
 			onclick={() => (showDeleteConfirm = true)}
 			class="gap-2 text-destructive focus:text-destructive cursor-pointer"

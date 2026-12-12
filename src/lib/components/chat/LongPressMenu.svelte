@@ -107,7 +107,7 @@
 
 	<!-- collisionPadding keeps the popover off the screen edge on phones. -->
 	<Popover.Content
-		class="w-auto p-2"
+		class="w-auto max-w-[95vw] p-2"
 		side="top"
 		align={isMe ? 'end' : 'start'}
 		collisionPadding={8}
@@ -116,7 +116,7 @@
 			<!-- Emoji reactions row; the divider only separates it from actions
 			     that actually follow (peer messages have none). -->
 			{#if !isDeleted && !isEditing}
-				<div class={cn('flex gap-1', showActions && 'border-b border-border pb-2')}>
+				<div class={cn('flex flex-wrap gap-1', showActions && 'border-b border-border pb-2')}>
 					{#each emojis as emoji (emoji)}
 						<button
 							onclick={() => handleReaction(emoji)}
@@ -131,7 +131,7 @@
 
 			<!-- Actions row (only for own messages) -->
 			{#if showActions}
-				<div class="flex gap-2">
+				<div class="flex flex-wrap gap-2">
 					{#if canReply}
 						<Button variant="ghost" size="sm" onclick={handleReply} class="gap-2">
 							<CornerUpLeft class="h-4 w-4" />

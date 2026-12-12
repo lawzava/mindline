@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { onDestroy } from 'svelte';
+	import { onMount } from 'svelte';
 	import { getBlob } from '$lib/media/blob-store';
 	import { renderableType } from '$lib/media/classify';
 	import { getRoomKeys } from '$lib/p2p';
@@ -16,6 +16,23 @@
 
 	let objectUrl = $state<string | null>(null);
 	let loadFailed = $state(false);
+	let container: HTMLDivElement;
+	let nearby = $state(false);
+	let playing = $state(false);
+	let height = $state(0);
+
+	onMount(() => {
+		const observer = new IntersectionObserver(
+			(entries) => {
+				const entry = entries[entries.length - 1];
+				nearby = entry.isIntersecting;
+				if (!nearby && objectUrl) height = container.offsetHeight;
+			},
+			{ root: container.closest('[data-message-scroll]'), rootMargin: '320px 0px' }
+		);
+		observer.observe(container);
+		return () => observer.disconnect();
+	});
 
 	const progress = $derived($transfers.get(attachment.transferId) ?? null);
 	const percent = $derived(
@@ -26,30 +43,52 @@
 	const isReady = $derived(attachment.state === 'ready' || attachment.state === 'local');
 	const isFailed = $derived(attachment.state === 'failed');
 
+	const shouldLoad = $derived(isReady && (nearby || playing));
+	const transferId = $derived(attachment.transferId);
+	const kind = $derived(attachment.kind);
 	$effect(() => {
-		if (!isReady || objectUrl) return;
+		if (!shouldLoad) return;
+		let cancelled = false;
+		let url: string | undefined;
+		loadFailed = false;
 		void (async () => {
 			try {
 				const keys = getRoomKeys();
 				if (!keys) return;
-				const blob = await getBlob(keys, roomId, attachment.transferId);
+				const blob = await getBlob(keys, roomId, transferId);
+				if (cancelled) return;
 				if (!blob) {
 					// Marked ready but absent locally (evicted or another device)
 					loadFailed = true;
 					return;
 				}
-				const type = renderableType(attachment.kind, blob.mime);
-				objectUrl = URL.createObjectURL(new Blob([blob.data as BufferSource], { type }));
+				const type = renderableType(kind, blob.mime);
+				url = URL.createObjectURL(new Blob([blob.data as BufferSource], { type }));
+				objectUrl = url;
 			} catch (error) {
+				if (cancelled) return;
 				console.warn('attachment load failed:', error);
 				loadFailed = true;
 			}
 		})();
+		return () => {
+			cancelled = true;
+			if (url) URL.revokeObjectURL(url);
+			objectUrl = null;
+		};
 	});
 
-	onDestroy(() => {
-		if (objectUrl) URL.revokeObjectURL(objectUrl);
-	});
+	async function imageSettled(event: Event) {
+		const image = event.currentTarget;
+		if (!(image instanceof HTMLImageElement)) return;
+		const url = image.src;
+		try {
+			if (event.type === 'load') await image.decode();
+		} catch {
+			// A failed decode must release the placeholder too.
+		}
+		if (nearby && objectUrl === url) height = 0;
+	}
 
 	function formatSize(bytes: number): string {
 		if (bytes < 1024) return `${bytes} B`;
@@ -64,7 +103,15 @@
 	}
 </script>
 
-<div class="max-w-xs" data-testid="media-attachment" data-state={attachment.state}>
+<div
+	bind:this={container}
+	style:min-height={height && !loadFailed && (!objectUrl || kind === 'image')
+		? `${height}px`
+		: undefined}
+	class="max-w-xs"
+	data-testid="media-attachment"
+	data-state={attachment.state}
+>
 	{#if isFailed}
 		<div
 			class="flex items-center gap-2 rounded-md border border-destructive/40 px-3 py-2 text-sm text-destructive"
@@ -97,6 +144,8 @@
 		{#if objectUrl}
 			<img
 				src={objectUrl}
+				onload={imageSettled}
+				onerror={imageSettled}
 				alt={attachment.name}
 				class="max-h-80 w-full rounded-md object-contain"
 				data-testid="media-image"
@@ -111,7 +160,14 @@
 	{:else if attachment.kind === 'voice'}
 		{#if objectUrl}
 			<div class="flex items-center gap-2">
-				<audio controls src={objectUrl} class="h-10 max-w-full" data-testid="media-audio"></audio>
+				<audio
+					onplay={() => (playing = true)}
+					onpause={() => (playing = false)}
+					controls
+					src={objectUrl}
+					class="h-10 max-w-full"
+					data-testid="media-audio"
+				></audio>
 				<span class="text-xs tabular-nums text-muted-foreground"
 					>{formatDuration(attachment.duration)}</span
 				>
@@ -120,7 +176,13 @@
 	{:else if attachment.kind === 'video'}
 		{#if objectUrl}
 			<!-- svelte-ignore a11y_media_has_caption -->
-			<video controls src={objectUrl} class="max-h-80 w-full rounded-md" data-testid="media-video"
+			<video
+				onplay={() => (playing = true)}
+				onpause={() => (playing = false)}
+				controls
+				src={objectUrl}
+				class="max-h-80 w-full rounded-md"
+				data-testid="media-video"
 			></video>
 		{/if}
 	{:else}

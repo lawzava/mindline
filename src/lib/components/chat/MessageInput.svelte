@@ -6,7 +6,7 @@
 	import { mediaKindFor } from '$lib/media/classify';
 	import { Recorder, type Recording } from '$lib/media/recorder';
 	import type { MediaKind } from '$lib/media/transfer';
-	import { peerCount } from '$lib/stores';
+	import { peerCount, relayedPeers, rotationStranded, connectionStatus } from '$lib/stores';
 	import { toast } from 'svelte-sonner';
 
 	interface Props {
@@ -25,6 +25,7 @@
 		) => Promise<void>;
 		onTyping?: (content: string) => void;
 		disabled?: boolean;
+		together?: boolean;
 		isSending?: boolean;
 		/** The message being answered, shown above the field until sent. */
 		replyTo?: { name: string; text: string } | null;
@@ -36,6 +37,7 @@
 		onSendMedia,
 		onTyping,
 		disabled = false,
+		together = false,
 		isSending = false,
 		replyTo = null,
 		onCancelReply
@@ -90,6 +92,17 @@
 	// thinking: it is on by default and one tap holds drafts until send.
 	const LIVE_TYPING_KEY = 'mindline_live_typing';
 	let liveTyping = $state(true);
+	const writingNote = $derived(
+		!liveTyping
+			? 'Private until you send.'
+			: $connectionStatus !== 'connected'
+				? 'Live sharing may be interrupted.'
+				: !$peerCount
+					? 'No one here to see edits.'
+					: $rotationStranded || $relayedPeers.length
+						? 'Limited connection. Drafts only travel directly.'
+						: 'Shares edits as you type.'
+	);
 
 	onMount(() => {
 		try {
@@ -99,31 +112,17 @@
 		}
 	});
 
-	// Drafts ride a lossy, unordered channel, so one clear can be dropped or
-	// overtaken by an earlier draft packet. Repeat it while drafts stay held.
-	let holdClearTimers: ReturnType<typeof setTimeout>[] = [];
-	function cancelHoldClears() {
-		for (const t of holdClearTimers) clearTimeout(t);
-		holdClearTimers = [];
-	}
-
 	function toggleLiveTyping() {
 		liveTyping = !liveTyping;
-		cancelHoldClears();
 		try {
 			localStorage.setItem(LIVE_TYPING_KEY, liveTyping ? 'on' : 'off');
 		} catch {
 			// Storage blocked: the choice lasts for this page only.
 		}
 		// Holding clears the draft peers already see. Going live shares the
-		// field as it stands, so the wire dot never glows over a silent wire.
+		// field as it stands.
 		if (!liveTyping) {
 			onTyping?.('');
-			holdClearTimers = [400, 1500].map((ms) =>
-				setTimeout(() => {
-					if (!liveTyping) onTyping?.('');
-				}, ms)
-			);
 		} else if (message.trim()) onTyping?.(message);
 	}
 
@@ -243,7 +242,6 @@
 
 	onDestroy(() => {
 		destroyed = true;
-		cancelHoldClears();
 		cancelVoice();
 	});
 
@@ -304,7 +302,7 @@
 />
 
 <div
-	class="flex shrink-0 flex-wrap items-end gap-1 border-t border-border bg-background px-2 py-2 pb-[calc(0.5rem+env(safe-area-inset-bottom))] sm:gap-1.5 sm:px-3"
+	class="mx-auto flex w-full max-w-3xl min-w-0 flex-wrap items-end gap-1 bg-background px-2 py-2 pb-[calc(0.5rem+env(safe-area-inset-bottom))] sm:px-3"
 >
 	{#if recorder && !isStartingRecording}
 		<div class="flex h-11 flex-1 items-center gap-3 rounded-[1.375rem] bg-destructive/5 px-4">
@@ -356,23 +354,30 @@
 				</Button>
 			</div>
 		{/if}
-		<div class="flex w-full items-center gap-1.5 px-1 text-xs text-muted-foreground">
-			<span id="live-typing-note">
-				{liveTyping
-					? 'Others see your typing before you send.'
-					: 'Drafts stay private until you send.'}
-			</span>
-			<!-- One stable name with aria-pressed; the visible verb is the action. -->
+		<div class="flex w-full flex-wrap items-center gap-x-2 px-1 text-xs text-muted-foreground">
+			{#if together}<span class="text-sm font-semibold text-foreground">You</span>{/if}
 			<button
 				type="button"
 				onclick={toggleLiveTyping}
 				aria-pressed={liveTyping}
-				aria-label="Live typing"
-				class="-my-1 shrink-0 rounded-md px-1.5 py-1 font-medium text-foreground outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring/50"
+				aria-label={liveTyping ? 'Live typing' : 'Private draft, live typing off'}
+				aria-describedby="live-typing-note"
+				class="flex min-h-10 shrink-0 items-center gap-1.5 rounded-lg px-1 text-sm font-medium text-foreground hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring/50"
+				title={liveTyping ? 'Switch to Private writing' : 'Share your current draft live'}
 				data-testid="live-typing-toggle"
 			>
-				{liveTyping ? 'Hold drafts' : 'Go live'}
+				<span
+					class="relative h-5 w-8 rounded-full {liveTyping ? 'bg-primary' : 'bg-muted-foreground'}"
+				>
+					<span
+						class="absolute top-0.5 size-4 rounded-full bg-background {liveTyping
+							? 'right-0.5'
+							: 'left-0.5'}"
+					></span>
+				</span>
+				{liveTyping ? 'Live' : 'Private'}
 			</button>
+			<span id="live-typing-note" class="min-w-[7rem] flex-1">{writingNote}</span>
 		</div>
 		{#if onSendMedia}
 			<Button
@@ -405,8 +410,8 @@
 		<div class="relative min-w-0 flex-1">
 			<textarea
 				bind:this={inputRef}
-				placeholder="Message"
-				aria-label="Message input"
+				placeholder={together ? 'Your writing' : 'Message'}
+				aria-label={together ? 'Your writing' : 'Message input'}
 				aria-describedby="live-typing-note"
 				enterkeyhint="send"
 				rows={1}
@@ -414,17 +419,9 @@
 				onkeydown={handleKeydown}
 				oninput={handleInput}
 				{disabled}
-				class={`flex max-h-40 min-h-10 w-full resize-none overflow-y-hidden rounded-[1.25rem] border border-input bg-input/60 px-4 py-2 text-base leading-[1.45] text-foreground outline-none transition-[color,box-shadow] placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-[2px] focus-visible:ring-ring/30 disabled:cursor-not-allowed disabled:opacity-50 ${onSendMedia && !message.trim() ? 'pr-11' : 'pr-4'}`}
+				class={`flex max-h-40 ${together ? 'min-h-16' : 'min-h-11'} w-full resize-none overflow-y-hidden rounded-2xl border border-input bg-muted/40 px-3 py-2.5 text-base leading-[1.45] text-foreground outline-none transition-[color,box-shadow] placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-[2px] focus-visible:ring-ring/30 disabled:cursor-not-allowed disabled:opacity-50 ${onSendMedia && !message.trim() ? 'pr-11' : 'pr-4'}`}
 				data-testid="message-input"
 			></textarea>
-			<!-- The wire dot: glows only when your words are actually on a wire
-			     (live typing on, text in the field AND at least one peer connected). -->
-			{#if liveTyping && message.trim() && $peerCount > 0}
-				<span
-					class="breathe absolute right-2 top-2 h-1.5 w-1.5 rounded-full bg-draft"
-					aria-hidden="true"
-				></span>
-			{/if}
 			{#if onSendMedia && !message.trim()}
 				<Button
 					variant="ghost"
@@ -443,7 +440,7 @@
 			onclick={handleSubmit}
 			disabled={disabled || isSending || !message.trim()}
 			size="icon"
-			class="h-10 w-10 shrink-0 rounded-full"
+			class="size-11 shrink-0 rounded-full disabled:bg-muted disabled:text-muted-foreground disabled:opacity-100"
 			data-testid="send-btn"
 		>
 			{#if isSending}

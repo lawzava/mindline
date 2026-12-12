@@ -61,14 +61,16 @@ test.describe('Required Live Typing + Wire Encryption', () => {
 		const input = page.locator('[data-testid="message-input"]');
 		await input.click();
 
-		// Type in three bursts; after each, the peer's draft must show the
-		// grown prefix — a progressive assertion, not a final-state check.
-		let typedSoFar = 0;
-		for (const cut of [10, 24, phrase.length]) {
-			await input.pressSequentially(phrase.slice(typedSoFar, cut), { delay: 40 });
-			await expect(draft).toContainText(phrase.slice(0, cut), { timeout: 5000 });
-			typedSoFar = cut;
-		}
+		// No pauses: a trailing debounce only shows the completed phrase.
+		const typing = input.pressSequentially(phrase, { delay: 40 });
+		await Promise.all([
+			typing,
+			(async () => {
+				await expect(draft).toContainText('watch this', { timeout: 1400 });
+				await expect(input).not.toHaveValue(phrase, { timeout: 100 });
+			})()
+		]);
+		await expect(draft).toContainText(phrase);
 
 		// Draft persists (no auto-vanish) until send...
 		await page.waitForTimeout(4000);
@@ -78,6 +80,15 @@ test.describe('Required Live Typing + Wire Encryption', () => {
 		await input.press('Enter');
 		await waitForMessage(pageB, phrase);
 		await expect(draft).toBeHidden({ timeout: 5000 });
+
+		// Paused bursts must also deliver every intermediate prefix.
+		const bursts = 'three distinct bursts';
+		let typed = 0;
+		for (const cut of [5, 14, bursts.length]) {
+			await input.pressSequentially(bursts.slice(typed, cut), { delay: 40 });
+			await expect(draft).toContainText(bursts.slice(0, cut));
+			typed = cut;
+		}
 
 		await cleanup(contextB);
 	});
@@ -99,8 +110,12 @@ test.describe('Required Live Typing + Wire Encryption', () => {
 		await input.pressSequentially('visible start', { delay: 30 });
 		await expect(draft).toContainText('visible start', { timeout: 5000 });
 
-		await page.getByTestId('live-typing-toggle').click();
-		await expect(page.getByTestId('live-typing-toggle')).toHaveAttribute('aria-pressed', 'false');
+		const toggle = page.getByTestId('live-typing-toggle');
+		await expect(toggle).toHaveAccessibleName(/Live/);
+		await expect(toggle).toHaveAttribute('aria-pressed', 'true');
+		await toggle.click();
+		await expect(toggle).toHaveAccessibleName(/Private/);
+		await expect(toggle).toHaveAttribute('aria-pressed', 'false');
 		await expect(draft).toBeHidden({ timeout: 5000 });
 
 		await input.click();

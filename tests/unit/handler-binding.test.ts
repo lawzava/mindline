@@ -3,6 +3,9 @@ import { routeP2PMessage, setSelfDeviceFn, setSendToPeerFn } from '$lib/p2p/hand
 import { messages } from '$lib/stores/messages';
 import { currentRoomId } from '$lib/stores/room';
 import { user } from '$lib/stores/user';
+import { drafts } from '$lib/stores/drafts';
+import { createDeviceIdentity } from '$lib/crypto/identity';
+import { signOrigin, verifyOrigin } from '$lib/crypto/origin';
 import type { Message } from '$lib/types/message';
 import type { TypedP2PMessage } from '$lib/p2p/types';
 
@@ -97,6 +100,62 @@ describe('incoming messages are bound to the session room', () => {
 });
 
 describe('peer messages carry the verified device, not the body identity', () => {
+	test('a received file retains the author signature covering its reply', async () => {
+		const author = await createDeviceIdentity();
+		const attachment = {
+			transferId: 'transfer',
+			kind: 'file' as const,
+			name: 'notes',
+			size: 4,
+			mime: 'text/plain',
+			state: 'ready' as const
+		};
+		const message: Message = {
+			...stored('file', SESSION_ROOM),
+			content: 'notes',
+			sender_device: author.deviceId,
+			attachment,
+			message_type: 'Media',
+			reply_to: 'quoted'
+		};
+		const origin = await signOrigin(author, SESSION_ROOM, message);
+		routeP2PMessage(
+			{
+				type: 'media-offer',
+				...attachment,
+				messageId: message.id,
+				roomId: SESSION_ROOM,
+				senderId: 'peer',
+				senderName: 'Peer',
+				salt: 'salt',
+				timestamp: message.timestamp,
+				replyTo: 'quoted',
+				origin
+			} as TypedP2PMessage,
+			author.deviceId
+		);
+		await vi.waitFor(() =>
+			expect(messages.getMessage(SESSION_ROOM, 'file')?.origin).toEqual(origin)
+		);
+		const received = messages.getMessage(SESSION_ROOM, 'file')!;
+		expect(received.reply_to).toBe('quoted');
+		expect(await verifyOrigin(SESSION_ROOM, received)).toBe(true);
+		expect(await verifyOrigin(SESSION_ROOM, { ...received, reply_to: null })).toBe(false);
+	});
+	test('a late draft cannot replace a newer draft or undo a clear', () => {
+		const type = (content: string, timestamp: number) =>
+			routeP2PMessage(
+				{ type: 'typing', senderName: 'Peer', senderId: PEER, content, timestamp },
+				PEER
+			);
+		type('newer', 20);
+		type('older', 10);
+		expect(drafts.getAll().map((d) => d.content)).toEqual(['newer']);
+		type('', 30);
+		type('old', 25);
+		expect(drafts.getAll()).toEqual([]);
+		drafts.clearAll();
+	});
 	test('a chat claiming my user id is attributed to the sending device', () => {
 		routeP2PMessage(
 			{

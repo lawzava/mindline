@@ -18,7 +18,6 @@
 	import { Loader2, User } from 'lucide-svelte';
 	import { toast } from 'svelte-sonner';
 	import { cn } from '$lib/utils';
-	import { peopleLabel } from '$lib/presence';
 
 	// Presence-as-subtitle: a 6px dot plus one line of text replaces the old
 	// pill cluster. Conventional status colors stay (green = connected,
@@ -55,7 +54,11 @@
 					};
 				}
 				return {
-					label: `Connected · ${peopleLabel($connectedPeers.map((id) => $peerNames.get(id)))}`,
+					label: n
+						? n === 1
+							? 'Connected · direct'
+							: `Connected · ${n} direct`
+						: 'Connected · just you',
 					dot: 'bg-success',
 					pulse: false
 				};
@@ -146,8 +149,8 @@
 	async function handleReconnect() {
 		isManualReconnecting = true;
 		try {
-			await reconnectP2P();
-			toast.success('Reconnected successfully!');
+			if (await reconnectP2P()) toast.success('Reconnected successfully!');
+			else if ($connectionError && !$isReconnectingStore) toast.error($connectionError);
 		} catch (error) {
 			console.error('Reconnection failed:', error);
 			toast.error('Failed to reconnect');
@@ -160,7 +163,7 @@
 {#snippet subtitle()}
 	<span class={cn('h-1.5 w-1.5 shrink-0 rounded-full', status.dot, status.pulse && 'breathe')}
 	></span>
-	<span class="truncate" data-testid="connection-status">{status.label}</span>
+	<span class="text-left leading-snug" data-testid="connection-status">{status.label}</span>
 	{#if $isSyncing}
 		<Loader2 class="h-3 w-3 shrink-0 animate-spin motion-reduce:animate-none" />
 	{/if}
@@ -180,7 +183,12 @@
 			>
 				{@render subtitle()}
 			</Popover.Trigger>
-			<Popover.Content class="w-64 p-2" side="bottom" align="start" data-testid="peer-list">
+			<Popover.Content
+				class="w-80 max-w-[94vw] p-2"
+				side="bottom"
+				align="start"
+				data-testid="peer-list"
+			>
 				<div class="space-y-2">
 					<span class="block border-b border-border pb-2 text-sm font-medium">In this room</span>
 					{#if $connectedPeers.length > 0}
@@ -188,13 +196,15 @@
 							{#each $connectedPeers as peerId (peerId)}
 								{@const isRelayed = $relayedPeers.includes(peerId)}
 								{@const vs = statusOf(peerId)}
-								<div class="flex items-center gap-2 rounded-md px-2 py-1.5">
+								<div class="flex flex-wrap items-center gap-2 rounded-md px-2 py-1.5">
 									<span
 										class={cn('h-1.5 w-1.5 rounded-full', isRelayed ? 'bg-warning' : 'bg-success')}
 									></span>
 									<User class="h-3.5 w-3.5 text-muted-foreground" />
-									<span class="truncate text-sm">{getPeerDisplayName(peerId)}</span>
-									<span class="ml-auto flex shrink-0 items-center gap-2">
+									<span class="flex-1 text-sm [overflow-wrap:anywhere]"
+										>{getPeerDisplayName(peerId)}</span
+									>
+									<span class="ml-auto flex flex-wrap items-center gap-2">
 										{#if isRelayed}
 											<span class="text-xs text-muted-foreground">relay</span>
 										{/if}

@@ -44,7 +44,7 @@
 	--draft: oklch(0.46 0.16 262);
 	--draft-idle: oklch(0.46 0.16 262 / 0.55);
 	--wash-draft: oklch(0.54 0.185 262 / 0.08);
-	--wash-sent: oklch(0.925 0.035 262);
+	--wash-sent: oklch(0.947 0.022 262);
 	--wash-peer: oklch(0.94 0.006 262);
 
 	/* Motion: state-conveying only */
@@ -82,7 +82,7 @@
 	--draft: oklch(0.74 0.13 262);
 	--draft-idle: oklch(0.74 0.13 262 / 0.55);
 	--wash-draft: oklch(0.64 0.17 262 / 0.1);
-	--wash-sent: oklch(0.27 0.045 262);
+	--wash-sent: oklch(0.255 0.032 262);
 	--wash-peer: oklch(0.235 0.012 262);
 }
 
@@ -268,10 +268,10 @@ html.dark[data-contrast='high'] {
 	 * peer bubble so the tint reads as a shade, not a new surface.
 	 */
 	.peer-shade {
-		background-color: oklch(0.935 0.022 var(--u-hue, 262));
+		background-color: oklch(0.956 0.009 var(--u-hue, 262));
 	}
 	.dark .peer-shade {
-		background-color: oklch(0.265 0.026 var(--u-hue, 262));
+		background-color: oklch(0.245 0.012 var(--u-hue, 262));
 	}
 	.peer-name {
 		color: oklch(0.52 0.13 var(--u-hue, 262));

@@ -48,8 +48,10 @@ interface Peer {
 	verified: boolean;
 	helloSent: boolean;
 	queuedCandidates: RTCIceCandidateInit[];
+	signalingGone: boolean;
 	restartTimer: ReturnType<typeof setTimeout> | null;
 	attemptTimer: ReturnType<typeof setTimeout> | null;
+	rejoinTimer?: ReturnType<typeof setTimeout>;
 	restartAttempts: number;
 	chatQueue: { raw: string; bytes: number }[];
 	chatQueueBytes: number;
@@ -121,6 +123,8 @@ export function relayEligible(type: string, wireBytes: number): boolean {
 	return !RELAY_FORBIDDEN_TYPES.has(type) && wireBytes <= MAX_RELAY_WIRE_BYTES;
 }
 
+export class JoinRejectedError extends Error {}
+
 export class P2PConnection {
 	private session: CryptoSession;
 	private config: P2PConfig;
@@ -128,6 +132,7 @@ export class P2PConnection {
 	private displayName: () => string;
 
 	private ws: WebSocket | null = null;
+	private pendingJoin: { fail: (error: Error) => void; joined: () => void } | null = null;
 	private myClientId: string | null = null;
 	// TURN servers minted by the signaling server, delivered on the 'client-id'
 	// welcome (the static frontend can't hold the Cloudflare secret). Combined
@@ -143,6 +148,7 @@ export class P2PConnection {
 	 * nothing it sends is acted on. Open rooms admit everyone.
 	 */
 	private isAdmitted: (deviceId: string) => boolean = () => true;
+	private onWaitingName?: (deviceId: string, name: string) => void;
 	private wsQueue: string[] = [];
 	private wsDrainTimer: ReturnType<typeof setTimeout> | null = null;
 	private reliableSendTail: Promise<void> = Promise.resolve();
@@ -195,30 +201,43 @@ export class P2PConnection {
 	// ============ lifecycle ============
 
 	async connect(): Promise<void> {
+		if (this.disposed || this.ws) throw new Error('signaling connection unavailable');
 		const protocol = this.config.useSSL ? 'wss' : 'ws';
 		const url = `${protocol}://${this.config.signalingServer}${this.config.websocketPath}`;
 
 		await new Promise<void>((resolve, reject) => {
 			const ws = new WebSocket(url);
+			this.ws = ws;
 			let receiving = Promise.resolve();
 			let queuedMessages = 0;
 			let queuedBytes = 0;
-			const timeout = setTimeout(() => {
+			const fail = (error: Error) => {
+				if (this.ws !== ws || !this.pendingJoin) return;
+				clearTimeout(timeout);
+				this.pendingJoin = null;
+				this.ws = null;
 				ws.close();
-				reject(new Error('signaling connection timeout'));
-			}, this.config.connectionTimeout ?? 5000);
+				reject(error);
+			};
+			const timeout = setTimeout(
+				() => fail(new Error('signaling connection timeout')),
+				this.config.connectionTimeout ?? 5000
+			);
+			this.pendingJoin = {
+				fail,
+				joined: () => {
+					clearTimeout(timeout);
+					this.pendingJoin = null;
+					resolve();
+				}
+			};
 
 			ws.onopen = () => {
-				clearTimeout(timeout);
-				this.ws = ws;
+				if (!this.isCurrentSignaling(ws)) return;
 				// Rendezvous under the key-derived name, never the path id (§3.1).
 				ws.send(JSON.stringify({ type: 'join', roomId: this.session.rendezvousId || this.roomId }));
-				resolve();
 			};
-			ws.onerror = () => {
-				clearTimeout(timeout);
-				reject(new Error('signaling connection failed'));
-			};
+			ws.onerror = () => fail(new Error('signaling connection failed'));
 			ws.onmessage = (event) => {
 				if (!this.isCurrentSignaling(ws)) return;
 				const raw = String(event.data);
@@ -244,7 +263,14 @@ export class P2PConnection {
 					});
 			};
 			ws.onclose = () => {
-				if (this.ws === ws) this.ws = null;
+				if (this.ws !== ws) return;
+				if (this.pendingJoin) return fail(new Error('signaling closed before join'));
+				this.ws = null;
+				if (this.wsDrainTimer) clearTimeout(this.wsDrainTimer);
+				this.wsDrainTimer = null;
+				this.wsQueue = [];
+				for (const peer of this.peers.values()) this.clearRejoinDeadline(peer);
+				for (const id of [...this.relayPeers.keys()]) this.signalingPeerGone(id);
 				// Healthy DataChannels survive; manager reconnects signaling.
 				if (!this.disposed) this.onConnectionLostCallback?.('signaling_server_disconnect');
 			};
@@ -253,6 +279,7 @@ export class P2PConnection {
 
 	disconnect(): void {
 		this.disposed = true;
+		this.pendingJoin?.fail(new Error('signaling join cancelled'));
 		try {
 			this.ws?.send(JSON.stringify({ type: 'leave' }));
 		} catch {
@@ -270,7 +297,7 @@ export class P2PConnection {
 	}
 
 	isWebSocketConnected(): boolean {
-		return this.ws !== null && this.ws.readyState === WebSocket.OPEN;
+		return !this.pendingJoin && this.ws?.readyState === WebSocket.OPEN;
 	}
 
 	/**
@@ -314,8 +341,12 @@ export class P2PConnection {
 		this.onKnockingCallback = cb;
 	}
 
-	setAdmission(predicate: (deviceId: string) => boolean): void {
+	setAdmission(
+		predicate: (deviceId: string) => boolean,
+		onWaitingName?: (deviceId: string, name: string) => void
+	): void {
 		this.isAdmitted = predicate;
+		this.onWaitingName = onWaitingName;
 	}
 
 	/** Whether the room seals direct messages under sender-key chains (§1.5). */
@@ -450,9 +481,10 @@ export class P2PConnection {
 				return;
 			wire = await this.session.sealMessage(message as unknown as Record<string, unknown>);
 		}
-		if (this.disposed) return;
+		if (this.disposed || !this.isAdmitted(peerDeviceId)) return;
 		if (peer?.verified && this.isCurrentPeer(peer)) {
-			const channel = isDraft ? peer.eph : peer.chat;
+			// A clear must arrive even when the unordered draft channel drops packets.
+			const channel = message.type === 'typing' && message.content !== '' ? peer.eph : peer.chat;
 			if (channel.readyState === 'open') {
 				try {
 					channel.send(wire);
@@ -694,6 +726,7 @@ export class P2PConnection {
 			return;
 		}
 
+		if (this.pendingJoin && !['client-id', 'room-joined', 'error'].includes(message.type)) return;
 		switch (message.type) {
 			case 'client-id':
 				this.myClientId = message.clientId ?? null;
@@ -702,41 +735,34 @@ export class P2PConnection {
 				break;
 
 			case 'room-joined': {
+				if (!message.yourId || !Array.isArray(message.peers)) return;
 				this.myClientId = message.yourId ?? this.myClientId;
 				const listed = new Set(message.peers ?? []);
-				// On the initial join `peers`/`relayPeers` are empty and these loops
-				// are no-ops. On a reconnect they are the fix for the "everyone must
-				// refresh" bug: the server minted us a fresh clientId, and every other
-				// member already saw our old socket close (peer-left) and tore us
-				// down, so NONE of our existing connections can still be live from the
-				// remote side — no matter what our local pc state reports, which can
-				// lag a remote teardown by seconds. So every peer must be rebuilt.
-				// A member the server STILL lists is the same person we're
-				// re-handshaking, not a departure: tear the stale pc down WITHOUT
-				// firing peer-disconnected (no "X left" toast, no peer-list flicker,
-				// no key rotation) and rebuild it fresh below. A member the server no
-				// longer lists genuinely left while we were gone, so remove it fully.
-				for (const clientId of [...this.peers.keys()]) {
-					if (listed.has(clientId)) this.removePeerConnectionOnly(clientId);
-					else this.removePeer(clientId);
+				// Signaling membership is not proof of direct channel liveness.
+				for (const [clientId, peer] of [...this.peers]) {
+					if (!listed.has(clientId)) this.signalingPeerGone(clientId);
+					else if (this.hasOpenChat(clientId) && peer.pc.connectionState === 'connected') {
+						peer.signalingGone = false;
+						// The other end still knows our old clientId. Negotiation sends
+						// an authenticated offer so it can rekey the existing pair.
+						this.clearRejoinDeadline(peer);
+						peer.rejoinTimer = setTimeout(
+							() => this.replaceRetainedPeer(peer),
+							this.config.offerTimeout ?? 15000
+						);
+						try {
+							peer.pc.restartIce();
+						} catch {
+							this.replaceRetainedPeer(peer);
+						}
+					} else this.removePeerConnectionOnly(clientId);
 				}
 				// Relay bindings are keyed to the pre-drop clientId and can't survive
 				// it; drop them so the rebuild below re-attempts direct (or a fresh
 				// relay hello). Unlisted relay peers genuinely left.
-				for (const clientId of [...this.relayPeers.keys()]) this.removePeer(clientId);
-				// The newcomer (us) initiates toward every existing member;
-				// collisions are handled by perfect negotiation. ensurePeer() builds
-				// a fresh connection for every clientId (the quiet teardown above left
-				// none in the map), each of which re-verifies via hello.
-				for (const peerId of listed) {
-					try {
-						this.ensurePeer(peerId);
-					} catch (error) {
-						// No WebRTC at all (blocked/unsupported): relay last resort.
-						console.warn('[P2P] RTCPeerConnection unavailable, trying relay:', error);
-						void this.offerRelay(peerId);
-					}
-				}
+				for (const clientId of [...this.relayPeers.keys()]) this.signalingPeerGone(clientId);
+				for (const peerId of listed) this.ensurePeerOrRelay(peerId);
+				this.pendingJoin?.joined();
 				break;
 			}
 
@@ -745,7 +771,7 @@ export class P2PConnection {
 				break;
 
 			case 'peer-left':
-				if (message.clientId) this.removePeer(message.clientId);
+				if (message.clientId) this.signalingPeerGone(message.clientId);
 				break;
 
 			case 'offer':
@@ -768,12 +794,57 @@ export class P2PConnection {
 				break;
 
 			case 'error':
-				console.warn('[P2P] signaling error:', message.error);
+				if (!this.pendingJoin) {
+					console.warn('[P2P] Signaling server reported an error');
+				} else if (message.message === 'Room is full.' || message.message === 'Invalid room ID') {
+					this.pendingJoin.fail(new JoinRejectedError(message.message));
+				} else {
+					this.pendingJoin.fail(new Error('Signaling join failed'));
+				}
 				break;
 		}
 	}
 
 	// ============ peers / perfect negotiation ============
+
+	private hasOpenChat(id: string): boolean {
+		const peer = this.peers.get(id);
+		return !!peer?.verified && peer.chat.readyState === 'open';
+	}
+
+	private signalingPeerGone(id: string): void {
+		const peer = this.peers.get(id);
+		if (!peer || !this.hasOpenChat(id)) return this.removePeer(id);
+		this.clearRejoinDeadline(peer);
+		this.relayPeers.delete(id);
+		peer.signalingGone = true;
+		// Chat can still report open after the remote browser has exited.
+		if (peer.pc.connectionState === 'disconnected' || peer.pc.connectionState === 'failed')
+			this.removePeer(id);
+	}
+
+	private clearRejoinDeadline(peer: Peer): void {
+		clearTimeout(peer.rejoinTimer);
+		peer.rejoinTimer = undefined;
+	}
+
+	// A remote that discarded its transport may not accept an ICE restart.
+	// Only the retained pair gets this fallback; a fresh pair uses normal ICE recovery.
+	private replaceRetainedPeer(peer: Peer): void {
+		if (!this.isCurrentPeer(peer) || !peer.rejoinTimer || this.ws?.readyState !== WebSocket.OPEN)
+			return;
+		this.removePeerConnectionOnly(peer.clientId);
+		this.ensurePeerOrRelay(peer.clientId);
+	}
+
+	private ensurePeerOrRelay(clientId: string): void {
+		try {
+			this.ensurePeer(clientId);
+		} catch (error) {
+			console.warn('[P2P] RTCPeerConnection unavailable, trying relay:', error);
+			void this.offerRelay(clientId);
+		}
+	}
 
 	private isCurrentPeer(peer: Peer): boolean {
 		// clientId can change on signaling reconnect; identity must still match
@@ -816,6 +887,7 @@ export class P2PConnection {
 			verified: false,
 			helloSent: false,
 			queuedCandidates: [],
+			signalingGone: false,
 			restartTimer: null,
 			attemptTimer: null,
 			restartAttempts: 0,
@@ -837,6 +909,7 @@ export class P2PConnection {
 				await this.sendAuthedSignaling(peer, 'offer', { description: pc.localDescription! });
 			} catch (error) {
 				console.warn('[P2P] negotiation failed:', error);
+				this.replaceRetainedPeer(peer);
 			} finally {
 				peer.makingOffer = false;
 			}
@@ -850,7 +923,17 @@ export class P2PConnection {
 
 		pc.onconnectionstatechange = () => {
 			if (!this.isCurrentPeer(peer)) return;
-			if (pc.connectionState === 'failed') {
+			if (
+				peer.signalingGone &&
+				(pc.connectionState === 'disconnected' || pc.connectionState === 'failed')
+			)
+				return this.removePeer(peer.clientId);
+			if (
+				peer.rejoinTimer &&
+				(pc.connectionState === 'failed' || pc.connectionState === 'closed')
+			) {
+				this.replaceRetainedPeer(peer);
+			} else if (pc.connectionState === 'failed') {
 				this.scheduleIceRestart(peer);
 			} else if (pc.connectionState === 'connected') {
 				peer.restartAttempts = 0;
@@ -863,6 +946,15 @@ export class P2PConnection {
 		};
 
 		chat.onopen = () => void this.sendHello(peer);
+		chat.onclose = () => {
+			if (peer.rejoinTimer) return this.replaceRetainedPeer(peer);
+			if (
+				this.isCurrentPeer(peer) &&
+				peer.verified &&
+				!this.relayPeers.get(peer.clientId)?.verified
+			)
+				this.removePeer(peer.clientId);
+		};
 		chat.onmessage = (event) => this.enqueueChatMessage(peer, event.data);
 		eph.onmessage = (event) => void this.handleChannelMessage(peer, event.data);
 
@@ -938,6 +1030,7 @@ export class P2PConnection {
 			void this.offerRelay(fromId);
 			return;
 		}
+		peer.signalingGone = false;
 		peer.deviceId = deviceId;
 		// Device ordering survives reconnects; tabs sharing an identity need
 		// the connection-specific clientIds to choose complementary roles.
@@ -957,6 +1050,9 @@ export class P2PConnection {
 		try {
 			peer.isSettingRemoteAnswerPending = description.type === 'answer';
 			await pc.setRemoteDescription(description);
+		} catch (error) {
+			if (this.isCurrentSignaling(source)) this.replaceRetainedPeer(peer);
+			throw error;
 		} finally {
 			peer.isSettingRemoteAnswerPending = false;
 		}
@@ -976,6 +1072,7 @@ export class P2PConnection {
 			if (!this.isCurrentPeer(peer) || !this.isCurrentSignaling(source)) return;
 			await this.sendAuthedSignaling(peer, 'answer', { description: pc.localDescription! });
 		}
+		if (this.isCurrentSignaling(source)) this.clearRejoinDeadline(peer);
 	}
 
 	private async handleCandidate(
@@ -1090,8 +1187,18 @@ export class P2PConnection {
 		}
 	}
 
-	private async sendHello(peer: Peer): Promise<void> {
-		if (peer.helloSent || !this.isCurrentPeer(peer)) return;
+	/** While waiting, only repeat the signed handshake, not a room message. */
+	refreshWaitingName(): void {
+		for (const peer of this.peers.values()) {
+			if (peer.helloSent && peer.chat.readyState === 'open') void this.sendHello(peer, true);
+		}
+		for (const [clientId, relay] of this.relayPeers) {
+			if (relay.verified) void this.offerRelay(clientId).catch(console.warn);
+		}
+	}
+
+	private async sendHello(peer: Peer, refresh = false): Promise<void> {
+		if ((!refresh && peer.helloSent) || !this.isCurrentPeer(peer)) return;
 		peer.helloSent = true;
 		try {
 			await this.queueReliableSend(async () => {
@@ -1160,7 +1267,10 @@ export class P2PConnection {
 			if (type === 'hello') {
 				// Duplicate hello: identity already pinned, but the generation
 				// advertisement may have moved (§3.4).
-				const dup = body as unknown as { g?: number; gid?: string };
+				const dup = body as unknown as { g?: number; gid?: string; name?: string };
+				if (envelope.t === 'hs' && peer.deviceId && typeof dup.name === 'string') {
+					this.onWaitingName?.(peer.deviceId, dup.name);
+				}
 				if (Number.isInteger(dup.g) && typeof dup.gid === 'string') {
 					await this.respondToAdvertisedGeneration(peer, dup.g!, dup.gid);
 				}
@@ -1442,7 +1552,11 @@ export class P2PConnection {
 					await this.offerRelay(fromId);
 				}
 				if (!this.isCurrentSignaling(source)) return;
-				this.onPeerConnectedCallback?.(info.deviceId, 'relay');
+				if (existing?.verified && existing.deviceId === info.deviceId) {
+					this.onWaitingName?.(info.deviceId, this.session.peerName(info.deviceId) ?? '');
+				} else {
+					this.onPeerConnectedCallback?.(info.deviceId, 'relay');
+				}
 			} else {
 				this.onKnockingCallback?.(fromId);
 			}
@@ -1462,7 +1576,7 @@ export class P2PConnection {
 				envelope,
 				relay.deviceId
 			)) as unknown as TypedP2PMessage;
-			if (!this.isCurrentSignaling(source)) return;
+			if (!this.isCurrentSignaling(source) || this.relayPeers.get(fromId) !== relay) return;
 			if (RELAY_FORBIDDEN_TYPES.has(body.type)) {
 				console.warn('[P2P] dropping relay-forbidden body type:', body.type);
 				return;
@@ -1483,6 +1597,7 @@ export class P2PConnection {
 		peer.chatQueue.length = 0;
 		peer.chatQueueBytes = 0;
 		this.clearIceTimers(peer);
+		this.clearRejoinDeadline(peer);
 		try {
 			peer.chat.close();
 			peer.eph.close();

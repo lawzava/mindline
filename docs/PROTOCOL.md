@@ -687,6 +687,11 @@ server strips it anyway);
 deviceId↔clientId binding is established by the first authenticated
 offer/answer or relay broadcast, including after signaling reconnects.
 Healthy DataChannels are never torn down by signaling loss.
+On rejoin, a listed peer keeps its verified open chat only if its
+connection is still connected. It offers an ICE restart under the new
+client ID. Failed negotiation or no answer within the offer timeout
+(default 15 s) triggers one fresh pair, then ordinary ICE recovery.
+Another signaling loss cancels that deadline.
 
 Managed TURN credentials (when the operator configures Cloudflare TURN) ride
 a repeated `client-id` message carrying the socket's own `clientId` plus
@@ -727,6 +732,9 @@ strict-direct peers are removed instead.
 | `chat`  | ordered, reliable (no maxRetransmits) | msg envelopes: chat/edit/delete/reaction/sync/control/ack |
 | `eph`   | unordered, `maxRetransmits: 0`        | eph envelopes: drafts, presence |
 | `media-{transferId}` | ordered, reliable, in-band (DCEP, no renegotiation) | media chunks (§5) |
+
+An empty draft uses the reliable `chat` channel with the same `eph`
+envelope. Receivers ignore drafts older than the latest draft or clear.
 
 Media channels MUST be closed by both sides after complete/abort; SCTP
 stream ids are recycled only after the close handshake, and close
@@ -794,16 +802,47 @@ signer must equal the verified device of the channel it arrived on
 (forwarders re-sign, §1.4); a member cannot pass off another member's
 signed envelope as its own or spend that member's replay slots.
 
-Cursor-paginated over the `chat` DataChannel **only — sync never relays**;
+Paginated over the `chat` DataChannel **only — sync never relays**;
 relay-only sessions get live messages without history, and the UI says so.
-`sync-request {since, cursor}` → `sync-response {messages[≤40],
-nextCursor?}` with page plaintext capped at 32 KB (wire envelope ≈ 44 KB
+Each direction sends an encrypted `sync-request {roomId, requesterId,
+lastSync, messageCount, summary?}`. Neither timestamps nor counts prove
+equality. Optional `summary: {version: 1, digests}` lists one unpadded
+base64url SHA-256 per unexpired message (up to 512, about 23 KiB). Hash
+the UTF-8 bytes of compact `JSON.stringify` on this ordered array, with
+absent entries encoded as null:
+
+```
+[room_id, id, sender_device ?? sender_id, sender_device, sender_name,
+ message_type, content, timestamp, edited, edit_timestamp,
+ reply_to, mentions, [[reaction, count, sortedUsers], ...], ttl, timer,
+ [sig, spki], [transferId, kind, name, mime, size, thumb, thumbMime, duration, waveform]]
+```
+
+Sort reaction keys and user IDs by UTF-16 code unit. Missing origin or
+attachment means null for that whole tuple. The verified device replaces
+the author's local user ID. Local delivery, verification and transfer
+status do not participate. The responder skips exact matches, retaining
+history order; equal histories need no response. A missing, unsupported,
+malformed, incomplete or oversized summary, either history above the
+limit, or a hash failure falls back to full pagination. Older responders
+ignore the extension. These hints never replace signature or expiry checks.
+
+`original_content` is local edit history: peers that missed intermediate
+edits can have different previous text for the same current message.
+Legacy copies without `sender_device` and copies awaiting an origin
+signature can cause extra sends.
+
+Send `sync-response {roomId, messages[≤40], timestamp}` one page at a
+time with page plaintext capped at 32 KB (wire envelope ≈ 44 KB
 after base64, safely under the 64 KiB SDP-default maxMessageSize). A
 single history item whose serialized size exceeds the page cap is
 excluded from sync entirely — it stays local and live-delivered only,
 so no page can break the cap. Edits
 reconcile by `(messageId, editTimestamp)` last-writer-wins; reaction state
-syncs as the full per-message reaction map (fixes removal resurrection).
+syncs as the full per-message reaction map. Reaction keys have no removal
+tombstones: the merge cannot tell a missing key from an unseen reaction.
+Such differences can resend the same body on every sync. Keeping reactions
+in the digest favors extra sends over hiding a reaction update.
 Only to key-confirmed peers. Sync pages are sealed under the **current**
 `k_msg(g)` like any other `msg` envelope — history reaches a returning
 member re-encrypted at the present generation, which is why catching up
@@ -818,7 +857,7 @@ sender_device, timestamp, kind, body, editedAt, replyTo))`, where `kind` is
 for an edited text message; `replyTo` is the quoted message id or empty
 (a deletion signs it empty). The message stores `{sig, spki}`; the SPKI must
 hash to `sender_device`. The author signs on send, edit, and delete, and the
-signature rides the live `chat`/`edit`/`delete` body; receivers keep it only
+signature rides the live `chat`/`media-offer`/`edit`/`delete` body; receivers keep it only
 if it verifies over the state they stored. History therefore carries the
 author's signature whichever member serves it.
 
@@ -1015,7 +1054,10 @@ request list.
   it readable at rest (history re-syncs from peers on the next keyed
   visit). Storage operations are serialized per room, so a stale
   fire-and-forget save can neither overwrite a newer write nor resurrect
-  a page deleted by burn.
+  a page deleted by burn. Adjacent queued saves share a write: the latest
+  copy of each ID wins over the freshly read page. Starting a write,
+  loading or clearing closes the batch. All callers wait for the same
+  commit attempt and expired media cleanup, including superseded copies.
 - `mindline-blobs`: media blobs encrypted with `k_storage`, AAD
   `lp(roomId, 'blob', transferId)`, keyed `{roomId}/{transferId}`; object
   URLs created on demand, revoked on leave; "burn room" deletes keys +

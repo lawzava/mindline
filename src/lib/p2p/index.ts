@@ -39,7 +39,7 @@ export {
 } from './types';
 
 // Connection class (for advanced use)
-export { P2PConnection } from './connection';
+export { JoinRejectedError, P2PConnection } from './connection';
 
 // Manager functions (primary API)
 export {

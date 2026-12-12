@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { version } from '$app/environment';
-	import { verifyThisBuild, type BuildCheck } from '$lib/verify-build';
+	import type { BuildCheck } from '$lib/verify-build';
 
 	// Opt-in: checking asks GitHub for the published list (PRIVACY.md).
 	let status = $state<'idle' | 'checking' | 'done' | 'error'>('idle');
@@ -10,6 +10,7 @@
 	async function check() {
 		status = 'checking';
 		try {
+			const { verifyThisBuild } = await import('$lib/verify-build');
 			result = await verifyThisBuild(version);
 			status = 'done';
 		} catch (e) {

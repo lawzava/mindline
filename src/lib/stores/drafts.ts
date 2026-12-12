@@ -21,6 +21,9 @@ const DRAFT_SETTLE_MS = 6000;
 function createDraftsStore() {
 	const { subscribe, set, update } = writable<Map<string, Draft>>(new Map());
 	const timeouts = new Map<string, ReturnType<typeof setTimeout>>();
+	// Keep the sender's watermark even after a clear. An older unordered
+	// packet can finish decrypting after a newer draft or reliable send.
+	const latest = new Map<string, number>();
 
 	return {
 		subscribe,
@@ -28,11 +31,14 @@ function createDraftsStore() {
 		/**
 		 * Set a draft message from a peer
 		 */
-		setDraft: (peerId: string, senderName: string, content: string) => {
+		setDraft: (peerId: string, senderName: string, content: string, sentAt: number) => {
+			if (!Number.isSafeInteger(sentAt) || sentAt <= (latest.get(peerId) ?? -1)) return;
+			latest.set(peerId, sentAt);
 			// Clear any existing timeout for this peer
 			const existingTimeout = timeouts.get(peerId);
 			if (existingTimeout) {
 				clearTimeout(existingTimeout);
+				timeouts.delete(peerId);
 			}
 
 			// Update the draft
@@ -73,6 +79,7 @@ function createDraftsStore() {
 		 * Clear a specific draft
 		 */
 		clearDraft: (peerId: string) => {
+			latest.delete(peerId);
 			const timeout = timeouts.get(peerId);
 			if (timeout) {
 				clearTimeout(timeout);
@@ -93,6 +100,7 @@ function createDraftsStore() {
 				clearTimeout(timeout);
 			}
 			timeouts.clear();
+			latest.clear();
 			set(new Map());
 		},
 

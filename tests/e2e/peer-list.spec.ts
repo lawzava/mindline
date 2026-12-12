@@ -132,9 +132,7 @@ test.describe('Peer List Component', () => {
 		const peerList = pageA.locator('[data-testid="peer-list"]');
 		await expect(peerList).toBeVisible();
 
-		// Should show Bob's name or peer ID
-		// The component shows either the name or "Peer {id}..."
-		await expect(peerList.locator('.truncate')).toBeVisible();
+		await expect(peerList.getByText('BobTest', { exact: true })).toBeVisible();
 
 		await cleanup(contextB);
 	});
@@ -207,21 +205,8 @@ test.describe('Peer List Component', () => {
 		const contextC = await browser.newContext();
 		const pageC = await contextC.newPage();
 		await joinRoom(pageC, roomId);
-
-		// Wait for all connections to establish
-		await pageA.waitForTimeout(3000);
-
-		// Check if A sees 2 peers
-		const peerCountA = pageA.locator('[data-testid="peer-count"]');
-		const count = await peerCountA.getAttribute('data-peer-count');
-
-		// Should count 2 people if all connected
-		if (count === '2') {
-			await expect(peerCountA).toHaveAttribute('data-peer-count', '2');
-		} else {
-			// P2P mesh might not be fully formed - at least should show some peers
-			console.log('Peer count for A:', count);
-		}
+		await pageA.getByTestId('admission-request').getByRole('button', { name: 'Let in' }).click();
+		await expect(pageA.getByTestId('peer-count')).toHaveAttribute('data-peer-count', '2');
 
 		await cleanup(contextC);
 		await cleanup(contextB);

@@ -1,5 +1,25 @@
 import { test, expect } from '@playwright/test';
-import { generateTestRoomId, keyFragmentFor, waitForConnectionStatus } from './helpers/test-utils';
+import {
+	generateTestRoomId,
+	joinRoom,
+	keyFragmentFor,
+	waitForConnectionStatus
+} from './helpers/test-utils';
+
+test('a bare code rejoins only a room with a saved key', async ({ page }) => {
+	const id = generateTestRoomId();
+	await joinRoom(page, id);
+	await page.goto('/');
+	await expect(page.getByTestId('create-room-btn')).toBeEnabled();
+	const input = page.getByTestId('join-room-input');
+	await input.fill(`${id}#k=bad`);
+	await input.press('Enter');
+	await expect(page.getByText('Paste the full invite link, including #k=…')).toBeVisible();
+	await input.fill(id);
+	await input.press('Enter');
+	await expect(page).toHaveURL(new RegExp(`/${id}$`));
+	await waitForConnectionStatus(page);
+});
 
 test.describe('Landing Page', () => {
 	test.describe.configure({ mode: 'serial' });
@@ -8,7 +28,8 @@ test.describe('Landing Page', () => {
 		await page.goto('/');
 
 		// Check main elements are visible
-		await expect(page.getByText('Talk on a live wire.')).toBeVisible();
+		await expect(page.getByRole('heading', { name: 'See each other think.' })).toBeVisible();
+		await expect(page.getByRole('button', { name: 'Start a room' })).toBeVisible();
 		await expect(page.getByText('end-to-end encrypted', { exact: false })).toBeVisible();
 		await expect(page.locator('[data-testid="create-room-btn"]')).toBeVisible();
 		await expect(page.locator('[data-testid="join-room-input"]')).toBeVisible();
@@ -105,7 +126,7 @@ test.describe('Landing Page', () => {
 		// Empty submit surfaces a hint and stays on the landing page.
 		await joinBtn.click();
 		await expect(input).toBeVisible();
-		await expect(page.getByText('Paste an invite link or room code to join.')).toBeVisible();
+		await expect(page.getByText('Paste the full invite link, including #k=…')).toBeVisible();
 
 		// Whitespace-only is treated as empty too — still no navigation.
 		await input.fill('   ');
@@ -115,6 +136,9 @@ test.describe('Landing Page', () => {
 		// A real value keeps the button enabled and ready to navigate.
 		await input.fill('test-room');
 		await expect(joinBtn).toBeEnabled();
+		await joinBtn.click();
+		await expect(page.getByText('Paste the full invite link, including #k=…')).toBeVisible();
+		await expect(page).toHaveURL(/\/$/);
 	});
 
 	test('should join room via Enter key', async ({ page }) => {
@@ -134,6 +158,20 @@ test.describe('Landing Page', () => {
 		await page.waitForURL(new RegExp(`/${roomId}`));
 		await waitForConnectionStatus(page);
 	});
+});
+
+test('the typing demo steps through a revision without motion', async ({ page }) => {
+	await page.emulateMedia({ reducedMotion: 'reduce' });
+	await page.goto('/');
+	await expect(page.getByTestId('create-room-btn')).toBeEnabled();
+	const demo = page.getByRole('region', { name: 'Live typing demo' });
+	await expect(demo).toContainText('Meet at six?');
+	const next = demo.getByRole('button', { name: 'Next edit' });
+	await next.click();
+	await expect(demo).toContainText('Meet at seven?');
+	await expect(demo).not.toContainText('six');
+	await next.click();
+	await expect(demo).toContainText('Seven works!');
 });
 
 test('the landing page names its build and links to how to verify it', async ({ page }) => {

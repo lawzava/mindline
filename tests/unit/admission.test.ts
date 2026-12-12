@@ -173,6 +173,22 @@ describe('admission controller', () => {
 		expect(conn.sendAdmission).not.toHaveBeenCalled();
 	});
 
+	test('a verified name refresh only changes an existing waiting request', async () => {
+		const { ctl, conn, hooks } = await foundedByFounder();
+		await ctl.onVerifiedPeer(bob.deviceId, 'Anonymous', 'direct');
+		ctl.renameWaitingPeer(bob.deviceId, ' Robin ');
+		expect(get(admission).pending.get(bob.deviceId)).toEqual({
+			name: 'Robin',
+			transport: 'direct'
+		});
+		expect(ctl.isAdmitted(bob.deviceId)).toBe(false);
+		expect(hooks.onAdmitted).not.toHaveBeenCalled();
+		expect(conn.sendAdmission).toHaveBeenCalledTimes(1);
+		ctl.onPeerGone(bob.deviceId);
+		ctl.renameWaitingPeer(bob.deviceId, 'Bob');
+		expect(get(admission).pending.size).toBe(0);
+	});
+
 	test('a newcomer waits; letting them in tells them with the roster and rotates keys', async () => {
 		const { ctl, conn, hooks } = await foundedByFounder();
 		expect(await ctl.onVerifiedPeer(bob.deviceId, 'Bob', 'direct')).toBe(false);
@@ -224,6 +240,38 @@ describe('admission controller', () => {
 		expect(joiner.ctl.isAdmitted(founder.deviceId)).toBe(true);
 		expect(joiner.hooks.onSelfAdmitted).toHaveBeenCalledWith(founder.deviceId);
 	});
+
+	test.each(['before', 'after'])(
+		'a guest welcomes the host only on approval when hello arrives %s the pending roster',
+		async (order) => {
+			const host = await foundedByFounder();
+			await host.ctl.onVerifiedPeer(bob.deviceId, 'Bob', 'direct');
+			memory.clear();
+			const guest = controller(bob, [founder.deviceId]);
+			await guest.ctl.load();
+			const pending = () => guest.ctl.handleMessage(lastNotice(host.conn)[1], founder.deviceId);
+			if (order === 'after') {
+				await pending();
+				// A full guest queue must not crowd out an already admitted host.
+				for (let i = 0; i < 20; i++)
+					await guest.ctl.onVerifiedPeer(`waiting-${i}`, 'Waiting', 'direct');
+			}
+			expect(await guest.ctl.onVerifiedPeer(founder.deviceId, 'Host', 'direct')).toBe(false);
+			if (order === 'before') await pending();
+			expect(guest.hooks.onAdmitted).not.toHaveBeenCalled();
+
+			await host.ctl.admit(bob.deviceId);
+			await guest.ctl.handleMessage(lastRoster(host.conn), founder.deviceId);
+			expect(guest.hooks.onAdmitted).toHaveBeenCalledWith(founder.deviceId, 'direct');
+			await guest.ctl.handleMessage(lastNotice(host.conn)[1], founder.deviceId);
+			expect(guest.hooks.onAdmitted).toHaveBeenCalledTimes(1);
+
+			await host.ctl.remove(bob.deviceId);
+			await guest.ctl.handleMessage(lastNotice(host.conn)[1], founder.deviceId);
+			expect(get(admission).self).toBe('removed');
+			expect(guest.hooks.onAdmitted).toHaveBeenCalledTimes(1);
+		}
+	);
 
 	test('removing a member tells them, and forces a new key', async () => {
 		const { ctl, conn, hooks } = await foundedByFounder();

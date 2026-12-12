@@ -8,7 +8,7 @@ test.describe('QR invite', () => {
 	}) => {
 		const roomId = generateTestRoomId();
 		await joinRoom(page, roomId);
-		await expect(page.getByText("You're the only one here.")).toBeVisible();
+		await expect(page.getByRole('heading', { name: 'Invite someone' })).toBeVisible();
 
 		const key = keyFragmentFor(roomId).slice('#k='.length);
 		const toggle = page.getByTestId('invite-qr-toggle');

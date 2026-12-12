@@ -1,8 +1,9 @@
 import { test, expect } from '@playwright/test';
 import {
 	generateTestRoomId,
-	waitForConnectionStatus,
 	createRoom,
+	createSecondContext,
+	waitForPeersConnected,
 	joinRoom,
 	goToLandingPage
 } from './helpers/test-utils';
@@ -24,16 +25,15 @@ test.describe('Room Page', () => {
 		await expect(page.locator('[data-testid="message-list"]')).toBeVisible();
 	});
 
-	test('should display truncated room ID', async ({ page }) => {
+	test('the header leads with a human label and keeps the room ID in the menu', async ({
+		page
+	}) => {
 		const roomId = generateTestRoomId();
 		await joinRoom(page, roomId);
 
-		// Room ID should show truncated version
-		const copyBtn = page.locator('[data-testid="copy-room-btn"]');
-		const buttonText = await copyBtn.textContent();
-		expect(buttonText).toContain('...');
-		// Should show first 8 characters
-		expect(buttonText).toContain(roomId.slice(0, 8));
+		await expect(page.getByTestId('copy-room-btn')).toHaveText('Your room');
+		await page.getByTestId('room-menu-btn').click();
+		await expect(page.getByText(`Room ${roomId.slice(0, 8)}…`)).toBeVisible();
 	});
 
 	test('should copy room ID to clipboard', async ({ page, context }, testInfo) => {
@@ -104,7 +104,7 @@ test.describe('Room Page', () => {
 		await page.locator('[data-testid="leave-room-btn"]').click();
 
 		await page.waitForURL('/');
-		await expect(page.getByText('Talk on a live wire.')).toBeVisible();
+		await expect(page.getByText('See each other think.')).toBeVisible();
 		await expect(page.getByText('Recent rooms')).toBeVisible();
 	});
 
@@ -234,7 +234,8 @@ test.describe('Room Page', () => {
 		await joinRoom(page, roomId);
 
 		// Empty state message should be visible
-		await expect(page.getByText("You're the only one here.")).toBeVisible();
+		await expect(page.getByRole('heading', { name: 'Invite someone' })).toBeVisible();
+		await expect(page.getByTestId('connection-status')).toContainText('just you');
 	});
 
 	test('should focus message input on load', async ({ page, isMobile }) => {
@@ -266,6 +267,55 @@ test.describe('Room Page', () => {
 		expect(roomId1).not.toBe(roomId2);
 		expect(page.url()).toContain(roomId2);
 	});
+});
+
+test('Together keeps one composer and separates live writing from sent history', async ({
+	page,
+	browser
+}) => {
+	const room = generateTestRoomId('together');
+	await joinRoom(page, room);
+	const input = page.getByTestId('message-input');
+	await page.getByTestId('live-typing-toggle').click();
+	await input.fill('only mine');
+	await page.getByTestId('room-menu-btn').click();
+	await page.getByRole('button', { name: 'Together', exact: true }).click();
+	await page.keyboard.press('Escape');
+	const other = page.getByTestId('together-peer');
+	await expect(other).toContainText('No one else here');
+	await expect(input).toHaveValue('only mine');
+	await expect(page.getByTestId('live-typing-toggle')).toHaveAttribute('aria-pressed', 'false');
+	const context = await createSecondContext(browser);
+	try {
+		const peer = await context.newPage();
+		await joinRoom(peer, room);
+		expect(await waitForPeersConnected(page, peer)).toBe(true);
+		await peer.getByTestId('message-input').fill('still thinking');
+		await expect(other).toContainText('still thinking');
+		await expect(page.getByTestId('draft-indicator')).toHaveCount(1);
+		await expect(page.getByTestId('message-list')).not.toContainText('still thinking');
+		await expect(peer.getByTestId('draft-indicator')).toHaveCount(0);
+		await peer.getByTestId('message-input').press('Enter');
+		await expect(other).not.toContainText('still thinking');
+		await expect(page.getByTestId('message-bubble')).toContainText('still thinking');
+		await expect(input).toHaveValue('only mine');
+		const third = await createSecondContext(browser);
+		try {
+			await joinRoom(await third.newPage(), room);
+			await expect(page.getByTestId('peer-count')).toHaveAttribute('data-peer-count', '2', {
+				timeout: 30000
+			});
+			await expect(other).toHaveCount(0);
+			await expect(input).toHaveValue('only mine');
+			await expect(page.getByTestId('live-typing-toggle')).toHaveAttribute('aria-pressed', 'false');
+		} finally {
+			await third.close();
+		}
+		await expect(other).toBeVisible();
+	} finally {
+		await context.close();
+	}
+	await expect(other).toContainText('No one else here');
 });
 
 test.describe('link hygiene', () => {

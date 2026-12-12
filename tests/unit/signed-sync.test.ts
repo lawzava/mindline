@@ -5,6 +5,7 @@ import { currentRoomId } from '$lib/stores/room';
 import { user } from '$lib/stores/user';
 import { createDeviceIdentity, type DeviceIdentity } from '$lib/crypto/identity';
 import { signOrigin } from '$lib/crypto/origin';
+import { buildSyncRequest } from '$lib/p2p/sync';
 import type { Message } from '$lib/types/message';
 import type { TypedP2PMessage } from '$lib/p2p/types';
 
@@ -61,9 +62,156 @@ beforeEach(async () => {
 const settle = () => new Promise((r) => setTimeout(r, 50));
 
 describe('history sync verifies author signatures', () => {
+	test('two live edits and a missed intermediate edit converge despite local edit history', async () => {
+		const initial = await signed(base('multi', alice.deviceId));
+		messages.setRoomMessages(ROOM, [initial]);
+		for (const [timestamp, newContent] of [
+			[2000, 'second'],
+			[3000, 'third']
+		] as const) {
+			const { origin } = await signed({
+				...initial,
+				edited: true,
+				edit_timestamp: timestamp,
+				content: newContent
+			});
+			routeP2PMessage(
+				{
+					type: 'edit',
+					roomId: ROOM,
+					messageId: initial.id,
+					senderId: 'local-user',
+					newContent,
+					timestamp,
+					origin
+				},
+				alice.deviceId
+			);
+			await vi.waitFor(() => expect(messages.getMessage(ROOM, initial.id)?.origin).toEqual(origin));
+		}
+		const live = messages.getMessage(ROOM, initial.id)!;
+		expect(live.original_content).toBe('second');
+		messages.setRoomMessages(ROOM, [initial]);
+		await sync([live]);
+		const received = messages.getMessage(ROOM, initial.id)!;
+		expect(received.original_content).toBe(initial.content);
+		expect(received.content).toBe('third');
+		const send = vi.fn();
+		setSendToPeerFn(send);
+		await routeP2PMessage(await buildSyncRequest(ROOM, 'peer', [live]), 'peer');
+		expect(send).not.toHaveBeenCalled();
+	});
+
+	test('live TTL, device reactions, deletion and media match the author copies', async () => {
+		const wire = {
+			roomId: ROOM,
+			senderId: 'user-id',
+			senderName: 'Alice',
+			timestamp: Date.now(),
+			ttl: 60000
+		};
+		const chat = { ...wire, messageId: 'text', type: 'chat', content: 'hello' } as const;
+		routeP2PMessage(chat, alice.deviceId);
+		routeP2PMessage(
+			{ ...wire, type: 'reaction', messageId: chat.messageId, reaction: 'ok', action: 'add' },
+			'reactor-device'
+		);
+		const author = base(chat.messageId, alice.deviceId, {
+			sender_id: wire.senderId,
+			content: chat.content,
+			ttl: wire.ttl,
+			timestamp: wire.timestamp,
+			reactions: { ok: { users: ['reactor-device'], count: 1 } }
+		});
+		const send = vi.fn();
+		setSendToPeerFn(send);
+		await routeP2PMessage(await buildSyncRequest(ROOM, 'peer', [author]), 'peer');
+		expect(send).not.toHaveBeenCalled();
+		routeP2PMessage({ ...wire, type: 'delete', messageId: chat.messageId }, alice.deviceId);
+		const attachment = {
+			transferId: 'clip',
+			kind: 'voice' as const,
+			name: 'clip.webm',
+			mime: 'audio/webm',
+			size: 10,
+			duration: 1,
+			waveform: [1, 2]
+		};
+		routeP2PMessage(
+			{
+				...wire,
+				...attachment,
+				type: 'media-offer',
+				messageId: 'voice',
+				nonceSalt: 'salt',
+				sha256: 'hash'
+			},
+			alice.deviceId
+		);
+		const copies: Message[] = [
+			{ ...author, message_type: 'Deleted', content: '[Message deleted]' },
+			{
+				...author,
+				id: 'voice',
+				message_type: 'Media',
+				content: attachment.name,
+				reactions: {},
+				attachment: { ...attachment, state: 'ready' }
+			}
+		];
+		expect(messages.getRoomMessages(ROOM)).toHaveLength(2);
+		await routeP2PMessage(await buildSyncRequest(ROOM, 'peer', copies), 'peer');
+		expect(send).not.toHaveBeenCalled();
+	});
+
+	test('missing reaction keys are not tombstones and differences keep sending', async () => {
+		const removed = await signed(base('reaction', alice.deviceId));
+		const stale = { ...removed, reactions: { ok: { count: 1, users: ['device'] } } };
+		messages.setRoomMessages(ROOM, [stale]);
+		await sync([removed]);
+		expect(messages.getMessage(ROOM, stale.id)?.reactions).toEqual(stale.reactions);
+		const pages: Message[][] = [];
+		setSendToPeerFn((_, body) => {
+			if (body.type === 'sync-response') pages.push(body.messages);
+		});
+		const request = await buildSyncRequest(ROOM, 'peer', [removed]);
+		await routeP2PMessage(request, 'peer');
+		await routeP2PMessage(request, 'peer');
+		expect(pages).toEqual([[stale], [stale]]);
+	});
+
+	test('a signed edit is the only delta and converges after verification', async () => {
+		const before = [
+			await signed(base('stable', alice.deviceId)),
+			await signed(base('changed', alice.deviceId))
+		];
+		const edit = await signed({
+			...before[1],
+			edited: true,
+			edit_timestamp: 2000,
+			content: 'revised',
+			original_content: before[1].content
+		});
+		const after = [before[0], edit];
+		const pages: Message[][] = [];
+		setSendToPeerFn((_, message) => {
+			if (message.type === 'sync-response') pages.push(message.messages);
+		});
+		messages.setRoomMessages(ROOM, after);
+		await routeP2PMessage(await buildSyncRequest(ROOM, 'peer', before), 'peer');
+		expect(pages).toEqual([[edit]]);
+		messages.setRoomMessages(ROOM, before);
+		await sync(pages[0]);
+		expect(messages.getMessage(ROOM, edit.id)).toMatchObject({
+			content: 'revised',
+			origin: edit.origin
+		});
+		await routeP2PMessage(await buildSyncRequest(ROOM, 'peer', after), 'peer');
+		expect(pages).toHaveLength(1);
+	});
+
 	test('a signed message served by another member is accepted as verified', async () => {
-		sync([await signed(base('s1', alice.deviceId))]);
-		await settle();
+		await sync([await signed(base('s1', alice.deviceId))]);
 		const got = messages.getMessage(ROOM, 's1');
 		expect(got?.unsigned).toBeFalsy();
 		expect(got?.origin).toBeTruthy();
@@ -71,20 +219,17 @@ describe('history sync verifies author signatures', () => {
 
 	test('a forged or altered signed message is dropped', async () => {
 		const good = await signed(base('s2', alice.deviceId));
-		sync([{ ...good, content: 'words Alice never wrote' }]);
-		await settle();
+		await sync([{ ...good, content: 'words Alice never wrote' }]);
 		expect(messages.getMessage(ROOM, 's2')).toBeUndefined();
 	});
 
 	test('an unsigned message is kept but marked as an unverified copy', async () => {
-		sync([base('s3', alice.deviceId)]);
-		await settle();
+		await sync([base('s3', alice.deviceId)]);
 		expect(messages.getMessage(ROOM, 's3')?.unsigned).toBe(true);
 	});
 
 	test('a message dated far in the future is refused', async () => {
-		sync([await signed(base('s4', alice.deviceId, { timestamp: Date.now() + 3_600_000 }))]);
-		await settle();
+		await sync([await signed(base('s4', alice.deviceId, { timestamp: Date.now() + 3_600_000 }))]);
 		expect(messages.getMessage(ROOM, 's4')).toBeUndefined();
 	});
 
@@ -95,12 +240,10 @@ describe('history sync verifies author signatures', () => {
 			message_type: 'Deleted',
 			content: '[Message deleted]'
 		});
-		sync([deletedState]);
-		await settle();
+		await sync([deletedState]);
 		expect(messages.getMessage(ROOM, 's5')?.message_type).toBe('Text');
 
-		sync([await signed(deletedState)]);
-		await settle();
+		await sync([await signed(deletedState)]);
 		expect(messages.getMessage(ROOM, 's5')?.message_type).toBe('Deleted');
 	});
 
@@ -111,8 +254,7 @@ describe('history sync verifies author signatures', () => {
 			edited: true,
 			edit_timestamp: 2000
 		});
-		sync([await signed(edited)]);
-		await settle();
+		await sync([await signed(edited)]);
 		expect(messages.getMessage(ROOM, 's6')?.content).toBe('fixed typo');
 	});
 });

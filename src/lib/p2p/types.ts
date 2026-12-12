@@ -74,6 +74,7 @@ export interface SignalingMessage {
 	targetId?: string;
 	data?: RTCSessionDescriptionInit | RTCIceCandidateInit | RelayPayload | RelayKeyPayload;
 	error?: string;
+	message?: string;
 }
 
 export interface EncryptedRelayPayload {
@@ -145,6 +146,7 @@ export interface SyncRequestMessage {
 	lastSync: number;
 	messageCount: number;
 	requesterId: string;
+	summary?: { version: 1; digests: string[] };
 }
 
 /** Response containing messages for synchronization */
@@ -223,7 +225,7 @@ export type TypedP2PMessage =
 	| DeleteMessage
 	| ReactionMessage
 	| DeliveryAckMessage
-	| MediaOffer
+	| (MediaOffer & Pick<ChatMessage, 'origin' | 'replyTo'>)
 	| MediaAccept
 	| MediaAbort
 	| ReadyMessage

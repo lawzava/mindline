@@ -23,8 +23,25 @@ const MAX_PAGES = 20;
 // freeze stale runtime config (signaling host) across releases.
 const ASSETS = [...build, ...files.filter((f) => !f.includes('env-config'))];
 
+// Kit builds the worker after writing Vite's client manifest. Resolve the
+// optional camera decoder by entry name, never by its generated chunk hash.
+// Without a manifest, keep all JS, including room history and unlock code.
+const manifests = import.meta.glob('../.svelte-kit/output/client/.vite/manifest.json', {
+	eager: true,
+	import: 'default'
+});
+const manifest = /** @type {import('vite').Manifest} */ (Object.values(manifests)[0] ?? {});
+const scanner = Object.values(manifest).find(
+	(entry) => entry.isDynamicEntry && entry.name === 'jsQR'
+);
+const PRECACHE = ASSETS.filter(
+	(path) =>
+		!(scanner && path.endsWith('/' + scanner.file)) &&
+		(!path.endsWith('.woff2') || path.includes('-latin-wght'))
+);
+
 sw.addEventListener('install', (event) => {
-	event.waitUntil(caches.open(CACHE).then((cache) => cache.addAll(ASSETS)));
+	event.waitUntil(caches.open(CACHE).then((cache) => cache.addAll(PRECACHE)));
 });
 
 sw.addEventListener('activate', (event) => {
@@ -100,9 +117,15 @@ sw.addEventListener('fetch', (event) => {
 	// Cache-first for the build's own files only.
 	if (ASSETS.includes(url.pathname)) {
 		event.respondWith(
-			caches
-				.open(CACHE)
-				.then(async (cache) => (await cache.match(event.request)) ?? fetch(event.request))
+			caches.open(CACHE).then(async (cache) => {
+				const cached = await cache.match(event.request);
+				if (cached) return cached;
+				const response = await fetch(event.request);
+				if (response.ok && response.status !== 206) {
+					event.waitUntil(cache.put(event.request, response.clone()).catch(() => {}));
+				}
+				return response;
+			})
 		);
 	}
 });

@@ -31,6 +31,7 @@
 		onDelete?: (messageId: string) => void;
 		onReaction?: (messageId: string, emoji: string) => void;
 		onReply?: (message: Message) => void;
+		revealQuote: (id: string) => void;
 		/** The message this one answers; null when it is not in local history. */
 		quoted?: { name: string; text: string } | null;
 	}
@@ -47,17 +48,14 @@
 		onDelete,
 		onReaction,
 		onReply,
+		revealQuote,
 		quoted
 	}: Props = $props();
 
 	// Bring the quoted message into view and mark it briefly.
 	function jumpToQuoted(event: Event) {
 		event.stopPropagation();
-		const target = message.reply_to && document.getElementById(`msg-${message.reply_to}`);
-		if (!target) return;
-		target.scrollIntoView({ block: 'center' });
-		target.classList.add('reply-target');
-		setTimeout(() => target.classList.remove('reply-target'), 1200);
+		if (message.reply_to) revealQuote(message.reply_to);
 	}
 
 	let isEditing = $state(false);
@@ -242,6 +240,7 @@
 	     on the bubble itself resolves against this shrink-to-fit row and
 	     collapses to ~2ch on touch devices, where the row has no buttons. -->
 	<div
+		data-history-item
 		class={cn(
 			'flex max-w-[min(78%,36rem)] items-center gap-1',
 			isMe ? 'flex-row-reverse' : 'flex-row'
@@ -332,8 +331,11 @@
 
 		<!-- Desktop-only: Actions on hover (hidden on touch devices) -->
 		{#if !isTouchDevice}
-			{#if isMe && !isDeleted && !isEditing && !message.attachment}
-				<MessageActions onEdit={startEdit} onDelete={handleDelete} />
+			{#if isMe && !isDeleted && !isEditing}
+				<MessageActions
+					onEdit={message.attachment ? undefined : startEdit}
+					onDelete={handleDelete}
+				/>
 			{/if}
 
 			{#if !isDeleted && !isEditing && onReply}

@@ -67,6 +67,8 @@ describe('burnRoomData (PROTOCOL.md §4, PRIVACY.md)', () => {
 		await saveRoomMessages(roomId, [makeMessage({ room_id: roomId })]);
 		await putBlob(keys, roomId, 'transfer-1', new TextEncoder().encode('img'), 'image/webp');
 		localStorage.setItem(`chatHistory_${roomId}`, '{"messages":[]}');
+		localStorage.setItem(`mindline_roster:${roomId}`, 'roster');
+		localStorage.setItem(`mindline_vouchers:${roomId}`, 'vouchers');
 
 		await burnRoomData(roomId);
 
@@ -78,6 +80,8 @@ describe('burnRoomData (PROTOCOL.md §4, PRIVACY.md)', () => {
 		await saveRoomKeys(roomId, keys);
 		expect(await loadRoomMessages(roomId)).toEqual([]);
 		expect(localStorage.getItem(`chatHistory_${roomId}`)).toBeNull();
+		expect(localStorage.getItem(`mindline_roster:${roomId}`)).toBeNull();
+		expect(localStorage.getItem(`mindline_vouchers:${roomId}`)).toBeNull();
 		// The device epoch high-water is NOT burned (§2): it is device-scoped
 		// and must never regress, or peers would censor this device forever.
 	});

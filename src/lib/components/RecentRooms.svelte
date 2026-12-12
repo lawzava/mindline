@@ -177,14 +177,14 @@
 					<button
 						onclick={(e) => startEdit(room, e)}
 						class="grid h-10 w-10 shrink-0 place-items-center rounded-md text-muted-foreground transition-opacity hover:bg-accent hover:text-foreground focus-visible:opacity-100 group-hover:opacity-100 [@media(hover:hover)]:opacity-0"
-						aria-label="Rename room"
+						aria-label={`Rename room: ${label(room)}`}
 					>
 						<Pencil class="h-3.5 w-3.5" />
 					</button>
 					<button
 						onclick={(e) => remove(room.id, e)}
 						class="grid h-10 w-10 shrink-0 place-items-center rounded-md text-muted-foreground transition-opacity hover:bg-accent hover:text-destructive focus-visible:opacity-100 group-hover:opacity-100 [@media(hover:hover)]:opacity-0"
-						aria-label="Remove room from this list"
+						aria-label={`Remove room from this list: ${label(room)}`}
 					>
 						<X class="h-4 w-4" />
 					</button>

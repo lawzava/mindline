@@ -145,14 +145,14 @@ test('recent room actions support keyboard activation without joining', async ({
 	);
 	await page.goto('/');
 	await expect(page.getByTestId('create-room-btn')).toBeEnabled();
-	await page.getByRole('button', { name: 'Rename room', exact: true }).focus();
+	await page.getByRole('button', { name: 'Rename room: Weekend plans', exact: true }).focus();
 	await page.keyboard.press('Enter');
 	await expect(page.getByRole('textbox', { name: 'Room name', exact: true })).toBeVisible();
 	await page.getByRole('textbox', { name: 'Room name', exact: true }).fill('Summer plans');
 	await page.getByRole('button', { name: 'Save room name' }).focus();
 	await page.keyboard.press('Enter');
 	await expect(page.getByText('Summer plans', { exact: true })).toBeVisible();
-	await page.getByRole('button', { name: 'Remove room from this list' }).focus();
+	await page.getByRole('button', { name: 'Remove room from this list: Summer plans' }).focus();
 	await page.keyboard.press('Space');
 	await expect(page.getByTestId('recent-room')).toHaveCount(0);
 	await expect(page).toHaveURL(/\/$/);
@@ -176,14 +176,12 @@ test('recent room actions remain visible on touch screens', async ({ browser, ba
 		});
 		await page.goto('/');
 		await expect(page.getByTestId('create-room-btn')).toBeEnabled();
-		await expect(page.getByRole('button', { name: 'Rename room', exact: true })).toHaveCSS(
-			'opacity',
-			'1'
-		);
-		await expect(page.getByRole('button', { name: 'Remove room from this list' })).toHaveCSS(
-			'opacity',
-			'1'
-		);
+		await expect(
+			page.getByRole('button', { name: 'Rename room: Weekend plans', exact: true })
+		).toHaveCSS('opacity', '1');
+		await expect(
+			page.getByRole('button', { name: 'Remove room from this list: Weekend plans' })
+		).toHaveCSS('opacity', '1');
 	} finally {
 		await context.close();
 	}
@@ -206,7 +204,7 @@ test('a long recent room list leaves the start controls reachable', async ({ pag
 	});
 	await page.goto('/');
 	await expect(page.getByTestId('create-room-btn')).toBeEnabled();
-	await expect(page.getByRole('heading', { name: 'Talk on a live wire.' })).toBeInViewport();
+	await expect(page.getByRole('heading', { name: 'See each other think.' })).toBeInViewport();
 	await page.getByTestId('create-room-btn').click();
 	await expect(page.getByTestId('message-input')).toBeVisible();
 });
@@ -223,7 +221,7 @@ test('copy invite falls back when the clipboard API rejects', async ({ page }) =
 	await joinRoom(page, generateTestRoomId('copy-fallback'));
 	await page.getByTestId('copy-room-btn').click();
 	await expect(
-		page.getByText('Invite link copied! Anyone with this link can read the room.')
+		page.getByText('Invite link copied! Anyone with the link can join.', { exact: true })
 	).toBeVisible();
 });
 
@@ -265,13 +263,11 @@ test('cancelling native sharing does not copy the private invite', async ({ page
 	});
 	await joinRoom(page, generateTestRoomId('share-cancel'));
 	await page.getByTestId('share-room-btn').click();
-	await expect(
-		page.getByText('Invite link copied! Anyone with this link can read the room.')
-	).toHaveCount(0);
+	await expect(page.getByText(/^Invite link copied!/)).toHaveCount(0);
 	await expect.poll(() => page.evaluate(() => localStorage.getItem('unexpected-copy'))).toBeNull();
 });
 
-test('a newcomer is asked for a name once and peers see it in the header', async ({
+test('a name set in the menu persists and peers see it in the header', async ({
 	page,
 	browser
 }) => {
@@ -283,18 +279,46 @@ test('a newcomer is asked for a name once and peers see it in the header', async
 		await joinRoom(peer, roomId);
 		expect(await waitForPeersConnected(page, peer)).toBe(true);
 		const prompt = peer.getByTestId('name-prompt');
+		await expect(prompt).toBeHidden();
+		await peer.getByTestId('room-menu-btn').click();
 		await expect(prompt).toBeVisible();
 		await prompt.getByRole('textbox').fill('Dana');
-		await prompt.getByRole('button', { name: 'Save' }).click();
+		await prompt.getByRole('textbox').press('Enter');
+		await peer.keyboard.press('Escape');
 		await expect(prompt).toBeHidden();
-		await expect(page.getByTestId('peer-count')).toContainText('Dana', { timeout: 15000 });
+		await expect(page.getByTestId('copy-room-btn')).toContainText('Dana', { timeout: 15000 });
 
 		await peer.reload();
 		await expect(peer.getByTestId('message-input')).toBeVisible();
 		await expect(peer.getByTestId('name-prompt')).toBeHidden();
+		await peer.getByTestId('room-menu-btn').click();
+		await expect(prompt.getByRole('textbox')).toHaveValue('Dana');
 	} finally {
 		await other.close();
 	}
+});
+
+test('keyboard users can delete an attachment but cannot edit it', async ({ page }) => {
+	await page.addInitScript(() => {
+		Object.defineProperty(navigator, 'maxTouchPoints', { value: 0 });
+		Reflect.deleteProperty(window, 'ontouchstart');
+	});
+	await joinRoom(page, generateTestRoomId('media-actions'));
+	await page.getByTestId('file-input').setInputFiles({
+		name: 'idea.txt',
+		mimeType: 'text/plain',
+		buffer: Buffer.from('idea')
+	});
+	await expect(page.getByTestId('media-attachment')).toBeVisible();
+	const options = page.getByRole('button', { name: 'Message options' });
+	await expect(options).toHaveCount(1);
+	await options.focus();
+	await page.keyboard.press('Enter');
+	await expect(page.getByRole('menuitem', { name: 'Edit' })).toHaveCount(0);
+	await page.getByRole('menuitem', { name: 'Delete' }).press('Enter');
+	await page.getByRole('button', { name: 'Delete', exact: true }).press('Enter');
+	await expect(page.getByTestId('media-attachment')).toHaveCount(0);
+	await expect(page.getByText('This message was deleted')).toBeVisible();
 });
 
 test('touch users can copy message text from the actions menu', async ({ browser, baseURL }) => {

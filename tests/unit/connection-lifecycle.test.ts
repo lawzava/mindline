@@ -5,8 +5,20 @@ import { P2PConnection } from '$lib/p2p/connection';
 import { CryptoSession } from '$lib/p2p/crypto-session';
 import { createRoomKey } from '$lib/crypto/keys';
 import type { TypedP2PMessage } from '$lib/p2p/types';
+import {
+	initializeP2P,
+	disconnectP2P,
+	reconnectP2P,
+	broadcastTyping,
+	getP2PConnection
+} from '$lib/p2p/manager';
+import { user, connection as status } from '$lib/stores';
+
+vi.mock('$app/environment', () => ({ browser: false }));
+vi.mock('svelte-sonner', () => ({ toast: { error: vi.fn() } }));
 
 class FakeChannel {
+	onclose: (() => void) | null = null;
 	readyState = 'open';
 	onopen: (() => void) | null = null;
 	onmessage: ((event: { data: string }) => void) | null = null;
@@ -67,6 +79,9 @@ class FakeSocket {
 		this.onmessage?.({ data: JSON.stringify(message) });
 		await vi.advanceTimersByTimeAsync(0);
 	}
+	joined() {
+		this.onmessage?.({ data: JSON.stringify({ type: 'room-joined', yourId: 'local', peers: [] }) });
+	}
 }
 
 describe('P2P peer callback lifecycle', () => {
@@ -113,12 +128,200 @@ describe('P2P peer callback lifecycle', () => {
 		const connecting = connection.connect();
 		socket = FakeSocket.instance;
 		socket.onopen?.();
+		socket.joined();
 		await connecting;
 	});
 	afterEach(() => {
+		disconnectP2P();
+		vi.restoreAllMocks();
 		connection.disconnect();
 		vi.useRealTimers();
 		vi.unstubAllGlobals();
+	});
+
+	test.each(['rejected', 'cancelled', 'timeout', 'closed'])(
+		'open is not joined: %s',
+		async (reason) => {
+			const pending = new P2PConnection(session as unknown as CryptoSession, {}, () => 'Local');
+			const lost = vi.fn();
+			pending.onConnectionLost(lost);
+			const result = pending.connect().then(
+				() => 'joined',
+				(error) => error.message
+			);
+			const ws = FakeSocket.instance;
+			ws.onopen?.();
+			if (reason === 'rejected') await ws.receive({ type: 'error', message: 'Room is full.' });
+			if (reason === 'cancelled') pending.disconnect();
+			if (reason === 'closed') ws.close();
+			await vi.advanceTimersByTimeAsync(5000);
+			expect(await result).toMatch(
+				reason === 'rejected' ? /Room is full\./ : /cancel|timeout|closed/
+			);
+			expect(lost).not.toHaveBeenCalled();
+			expect(pending.isWebSocketConnected()).toBe(false);
+		}
+	);
+
+	function setupManager() {
+		vi.stubGlobal('sessionStorage', { removeItem: vi.fn() });
+		user.initialize('Local', 'local');
+		vi.spyOn(CryptoSession, 'create').mockResolvedValue({
+			...session,
+			onGenerationChange: vi.fn()
+		} as unknown as CryptoSession);
+	}
+
+	async function startManager() {
+		setupManager();
+		const init = initializeP2P('room');
+		await vi.advanceTimersByTimeAsync(0);
+		const joined = FakeSocket.instance;
+		joined.onopen?.();
+		joined.joined();
+		await init;
+		return joined;
+	}
+
+	test('explicit retry keeps initial options and cannot revive a left room', async () => {
+		setupManager();
+		const init = initializeP2P('room', { icePoolSize: 3 }).catch((error) => error);
+		await vi.advanceTimersByTimeAsync(0);
+		const failed = FakeSocket.instance;
+		failed.close();
+		expect(await init).toBeInstanceOf(Error);
+		const retry = reconnectP2P();
+		await vi.advanceTimersByTimeAsync(0);
+		const next = FakeSocket.instance;
+		expect(next).not.toBe(failed);
+		next.onopen?.();
+		await next.receive({ type: 'room-joined', yourId: 'again', peers: ['remote'] });
+		expect(await retry).toBe(true);
+		expect(FakePeerConnection.instances.at(-1)?.configuration?.iceCandidatePoolSize).toBe(3);
+		disconnectP2P();
+		expect(await reconnectP2P()).toBe(false);
+		expect(FakeSocket.instance).toBe(next);
+	});
+
+	test('leaving after a failed initial join forgets the retry target', async () => {
+		setupManager();
+		const init = initializeP2P('room').catch((error) => error);
+		await vi.advanceTimersByTimeAsync(0);
+		const failed = FakeSocket.instance;
+		await failed.receive({ type: 'error', message: 'Room is full.' });
+		expect(await init).toBeInstanceOf(Error);
+		disconnectP2P();
+		expect(await reconnectP2P()).toBe(false);
+		expect(FakeSocket.instance).toBe(failed);
+	});
+
+	test('manual rejection stops timers but allows a fresh explicit attempt', async () => {
+		const joined = await startManager();
+		joined.close();
+		const retry = reconnectP2P();
+		const rejected = FakeSocket.instance;
+		await rejected.receive({ type: 'error', message: 'Invalid room ID' });
+		expect(await retry).toBe(false);
+		expect(status.get().error).toBe('Invalid room ID');
+		await vi.advanceTimersByTimeAsync(60000);
+		expect(FakeSocket.instance).toBe(rejected);
+		const again = reconnectP2P();
+		expect(FakeSocket.instance).not.toBe(rejected);
+		FakeSocket.instance.joined();
+		expect(await again).toBe(true);
+	});
+
+	test('temporary join errors keep automatic repair active', async () => {
+		const joined = await startManager();
+		joined.close();
+		const retry = reconnectP2P();
+		const failed = FakeSocket.instance;
+		await failed.receive({ type: 'error', message: 'Too many room join attempts. Please wait.' });
+		expect(await retry).toBe(false);
+		expect(status.get().reconnection.isReconnecting).toBe(true);
+		await vi.advanceTimersByTimeAsync(2000);
+		expect(FakeSocket.instance).not.toBe(failed);
+		await FakeSocket.instance.receive({ type: 'room-joined', yourId: 'again', peers: [] });
+		expect(status.get().status).toBe('connected');
+	});
+
+	test('post-join errors warn without reflecting server text', async () => {
+		const warning = vi.spyOn(console, 'warn').mockImplementation(() => {});
+		await socket.receive({ type: 'error', message: 'private server text' });
+		expect(warning).toHaveBeenCalledOnce();
+		expect(JSON.stringify(warning.mock.calls)).not.toContain('private server text');
+		expect(connection.isWebSocketConnected()).toBe(true);
+	});
+
+	test('a clear repeats once unless a new draft or leave cancels it', async () => {
+		await startManager();
+		const wire = vi.spyOn(getP2PConnection()!, 'broadcast');
+		broadcastTyping('');
+		await vi.advanceTimersByTimeAsync(1000);
+		expect(wire).toHaveBeenCalledTimes(2);
+		expect(wire).toHaveBeenLastCalledWith(expect.objectContaining({ content: '' }));
+		broadcastTyping('');
+		broadcastTyping('resumed');
+		await vi.advanceTimersByTimeAsync(1000);
+		expect(wire).toHaveBeenCalledTimes(4);
+		expect(wire).toHaveBeenLastCalledWith(expect.objectContaining({ content: 'resumed' }));
+		broadcastTyping('');
+		disconnectP2P();
+		await vi.advanceTimersByTimeAsync(1000);
+		expect(wire).toHaveBeenCalledTimes(5);
+	});
+
+	test('leaving during signaling backoff never opens another socket', async () => {
+		const joined = await startManager();
+		await vi.advanceTimersByTimeAsync(1100);
+		joined.close();
+		await vi.advanceTimersByTimeAsync(100);
+		expect(status.get().reconnection.isReconnecting).toBe(true);
+		disconnectP2P();
+		await vi.advanceTimersByTimeAsync(1500);
+		expect(FakeSocket.instance).toBe(joined);
+		expect(status.get().status).toBe('disconnected');
+	});
+
+	test('successful repair resets backoff, terminal refusal stops it', async () => {
+		const joined = await startManager();
+		joined.close();
+		await vi.advanceTimersByTimeAsync(1000);
+		const repair = FakeSocket.instance;
+		expect(repair).not.toBe(joined);
+		repair.onopen?.();
+		expect(status.get().status).not.toBe('connected');
+		await repair.receive({ type: 'room-joined', yourId: 'replacement', peers: [] });
+		expect(status.get().status).toBe('connected');
+		repair.close();
+		expect(status.get().reconnection.attemptCount).toBe(1);
+		await vi.advanceTimersByTimeAsync(1000);
+		const rejected = FakeSocket.instance;
+		rejected.onopen?.();
+		await rejected.receive({ type: 'error', message: 'Room is full.' });
+		await vi.advanceTimersByTimeAsync(60000);
+		expect(status.get().error).toBe('Room is full.');
+		expect(status.get().reconnection.isReconnecting).toBe(false);
+		expect(FakeSocket.instance).toBe(rejected);
+	});
+
+	test('bounded draft cadence coalesces latest and cancels on clear and leave', async () => {
+		await startManager();
+		const wire = vi.spyOn(getP2PConnection()!, 'broadcast');
+		for (const value of ['a', 'ab', 'abc', 'abcd']) {
+			broadcastTyping(value);
+			await vi.advanceTimersByTimeAsync(40);
+		}
+		expect(wire.mock.calls.map(([m]) => (m as { content: string }).content)).toEqual(['a', 'abcd']);
+		broadcastTyping('never send');
+		broadcastTyping('');
+		await vi.advanceTimersByTimeAsync(200);
+		expect(wire).toHaveBeenLastCalledWith(expect.objectContaining({ content: '' }));
+		broadcastTyping('new');
+		broadcastTyping('cancel');
+		disconnectP2P();
+		await vi.advanceTimersByTimeAsync(200);
+		expect(wire).toHaveBeenCalledTimes(4);
 	});
 
 	test('new connections gather candidates on demand by default', async () => {
@@ -139,6 +342,7 @@ describe('P2P peer callback lifecycle', () => {
 		connection = new P2PConnection(withRendezvous as unknown as CryptoSession, {}, () => 'Local');
 		const connecting = connection.connect();
 		FakeSocket.instance.onopen?.();
+		FakeSocket.instance.joined();
 		await connecting;
 		const frames = FakeSocket.instance.send.mock.calls.map(([f]) => JSON.parse(f as string));
 		expect(frames).toContainEqual({ type: 'join', roomId: 'rv-derived-id' });
@@ -170,6 +374,7 @@ describe('P2P peer callback lifecycle', () => {
 		const connecting = connection.connect();
 		socket = FakeSocket.instance;
 		socket.onopen?.();
+		socket.joined();
 		await connecting;
 		const pc = await join();
 		expect(pc.configuration?.iceCandidatePoolSize).toBe(2);
@@ -204,6 +409,7 @@ describe('P2P peer callback lifecycle', () => {
 		const connecting = connection.connect();
 		socket = FakeSocket.instance;
 		socket.onopen?.();
+		socket.joined();
 		await connecting;
 		const pc = await join();
 		// Successful signaling authentication identifies the peer even when
@@ -299,6 +505,7 @@ describe('P2P peer callback lifecycle', () => {
 		connection.onPeerDisconnected(disconnected);
 		const old = await join();
 		await verify(old);
+		old.channels[0].close();
 		const replacement = await join();
 		await verify(replacement);
 		old.onconnectionstatechange?.();
@@ -320,6 +527,7 @@ describe('P2P peer callback lifecycle', () => {
 		old.ondatachannel?.({ channel: liveChannel });
 		expect(media).toHaveBeenCalledExactlyOnceWith('remote-device', 'live', liveChannel);
 		media.mockClear();
+		old.channels[0].close();
 		await join();
 		old.connectionState = 'failed';
 		old.onconnectionstatechange?.();
@@ -417,6 +625,7 @@ describe('P2P peer callback lifecycle', () => {
 		let finish!: (body: { type: string; text: string }) => void;
 		session.openMessage.mockImplementationOnce(() => new Promise((resolve) => (finish = resolve)));
 		old.channels[0].onmessage?.({ data: '{}' });
+		old.channels[0].close();
 		await join();
 		finish({ type: 'chat', text: 'late' });
 		old.channels[1].onmessage?.({ data: '{}' });
@@ -440,17 +649,104 @@ describe('P2P peer callback lifecycle', () => {
 		expect(socket.send).not.toHaveBeenCalled();
 	});
 
+	async function rejoin(pc: FakePeerConnection) {
+		pc.restartIce.mockImplementation(() => void pc.onnegotiationneeded?.());
+		pc.setLocalDescription.mockImplementation(async () => {
+			pc.signalingState = 'have-local-offer';
+		});
+		pc.setRemoteDescription.mockImplementation(async () => {
+			pc.signalingState = 'stable';
+		});
+		socket.close();
+		const repair = connection.reconnectSignaling();
+		socket = FakeSocket.instance;
+		socket.onopen?.();
+		await socket.receive({ type: 'room-joined', yourId: 'replacement', peers: ['remote'] });
+		await vi.advanceTimersByTimeAsync(100);
+		await repair;
+	}
+
+	const answer = {
+		type: 'answer',
+		fromId: 'remote',
+		data: {
+			auth: { deviceId: 'remote-device', hmac: 'valid' },
+			description: { type: 'answer', sdp: '' }
+		}
+	};
+
+	test('a disconnected PC with a still-open chat is replaced on rejoin', async () => {
+		const pc = await join();
+		await verify(pc);
+		pc.connectionState = 'disconnected';
+		pc.onconnectionstatechange?.();
+		expect(pc.channels[0].readyState).toBe('open');
+		await rejoin(pc);
+		expect(pc.connectionState).toBe('closed');
+		expect(pc.restartIce).not.toHaveBeenCalled();
+		expect(FakePeerConnection.instances).toHaveLength(2);
+	});
+
+	test.each(['rejected', 'timeout'])(
+		'a retained offer gets one fresh pair on %s',
+		async (failure) => {
+			const pc = await join();
+			await verify(pc);
+			await rejoin(pc);
+			expect(pc.signalingState).toBe('have-local-offer');
+			if (failure === 'rejected') {
+				pc.setRemoteDescription.mockRejectedValueOnce(new Error('remote transport replaced'));
+				await socket.receive(answer);
+			} else await vi.advanceTimersByTimeAsync(15000);
+			expect(pc.connectionState).toBe('closed');
+			expect(FakePeerConnection.instances).toHaveLength(2);
+			const fresh = FakePeerConnection.instances[1];
+			await verify(fresh);
+			await vi.advanceTimersByTimeAsync(30000);
+			expect(FakePeerConnection.instances).toHaveLength(2);
+			expect(connection.getDirectPeers()).toEqual(['remote-device']);
+		}
+	);
+
+	test('another signaling loss cancels the retained offer deadline', async () => {
+		const pc = await join();
+		await verify(pc);
+		await rejoin(pc);
+		socket.close();
+		await vi.advanceTimersByTimeAsync(30000);
+		expect(connection.getDirectPeers()).toEqual(['remote-device']);
+		expect(FakePeerConnection.instances).toEqual([pc]);
+	});
+
+	test('a retained pair offers under the new signaling identity', async () => {
+		const pc = await join();
+		await verify(pc);
+		await rejoin(pc);
+		expect(session.signalingAuth).toHaveBeenCalledWith('replacement');
+		expect(socket.send.mock.calls.map(([wire]) => JSON.parse(wire))).toContainEqual(
+			expect.objectContaining({ type: 'offer', targetId: 'remote' })
+		);
+		await socket.receive(answer);
+		await vi.advanceTimersByTimeAsync(30000);
+		expect(FakePeerConnection.instances).toEqual([pc]);
+		expect(connection.getDirectPeers()).toEqual(['remote-device']);
+	});
+
 	test('callbacks on a rekeyed live peer use its current clientId', async () => {
 		const pc = await join();
 		await verify(pc);
+		await socket.receive({ type: 'peer-left', clientId: 'remote' });
 		await socket.receive({
-			type: 'answer',
+			type: 'offer',
 			fromId: 'remote-reconnected',
 			data: {
 				auth: { deviceId: 'remote-device', hmac: 'valid' },
-				description: { type: 'answer', sdp: '' }
+				description: { type: 'offer', sdp: '' }
 			}
 		});
+		pc.connectionState = 'disconnected';
+		pc.onconnectionstatechange?.();
+		expect(connection.getDirectPeers()).toEqual(['remote-device']);
 		socket.send.mockClear();
 		await pc.onnegotiationneeded?.();
 		await pc.onicecandidate?.({ candidate: { toJSON: () => ({}) } });
@@ -482,6 +778,7 @@ describe('P2P peer callback lifecycle', () => {
 		const reconnecting = connection.reconnectSignaling();
 		socket = FakeSocket.instance;
 		socket.onopen?.();
+		socket.joined();
 		await reconnecting;
 		await join();
 		socket.send.mockClear();
@@ -737,6 +1034,7 @@ describe('P2P peer callback lifecycle', () => {
 		const connecting = connection.connect();
 		socket = FakeSocket.instance;
 		socket.onopen?.();
+		socket.joined();
 		await connecting;
 		socket.onmessage?.({
 			data: JSON.stringify({ type: 'room-joined', yourId: 'local', peers: ['remote'] })
@@ -870,6 +1168,7 @@ describe('P2P peer callback lifecycle', () => {
 		const opening = other.connect();
 		const otherSocket = FakeSocket.instance;
 		otherSocket.onopen?.();
+		otherSocket.joined();
 		await opening;
 		try {
 			await otherSocket.receive({ type: 'room-joined', yourId: 'remote', peers: ['local'] });
@@ -925,6 +1224,7 @@ describe('P2P peer callback lifecycle', () => {
 		const reconnecting = connection.reconnectSignaling();
 		socket = FakeSocket.instance;
 		socket.onopen?.();
+		socket.joined();
 		await reconnecting;
 		const replacement = await join();
 		finish(true);
@@ -973,20 +1273,47 @@ describe('P2P peer callback lifecycle', () => {
 		}
 	});
 
-	// OPEN (audit D14/D49): the server announces peer-left whenever a member's
-	// signaling socket drops, so the member's momentary signaling loss closes
-	// a healthy, verified DataChannel on every other peer, against
-	// PROTOCOL.md "Healthy DataChannels are never torn down by signaling
-	// loss". Flip to test() once peer-left spares open verified peers.
-	test.fails('peer-left for a verified peer with an open chat channel keeps it', async () => {
+	test.each(['signaling', 'transport'])(
+		'a departed peer is removed even with chat open (%s lost first)',
+		async (first) => {
+			const pc = await join();
+			await verify(pc);
+			const disconnected = vi.fn();
+			connection.onPeerDisconnected(disconnected);
+			const leave = () => socket.receive({ type: 'peer-left', clientId: 'remote' });
+			const loseTransport = () => {
+				pc.connectionState = 'disconnected';
+				pc.onconnectionstatechange?.();
+			};
+			if (first === 'signaling') await leave();
+			else loseTransport();
+			expect(disconnected).not.toHaveBeenCalled();
+			expect(pc.channels[0].readyState).toBe('open');
+			if (first === 'signaling') loseTransport();
+			else await leave();
+			expect(connection.getDirectPeers()).toEqual([]);
+			expect(disconnected).toHaveBeenCalledExactlyOnceWith('remote-device');
+		}
+	);
+
+	test('signaling loss keeps a verified channel until chat closes', async () => {
 		const pc = await join();
 		await verify(pc);
 		const disconnected = vi.fn();
 		connection.onPeerDisconnected(disconnected);
 		await socket.receive({ type: 'peer-left', clientId: 'remote' });
+		socket.close();
+		const repair = connection.reconnectSignaling();
+		socket = FakeSocket.instance;
+		socket.onopen?.();
+		socket.joined();
+		await repair;
 		expect(pc.connectionState).toBe('connected');
 		expect(connection.getDirectPeers()).toEqual(['remote-device']);
 		expect(disconnected).not.toHaveBeenCalled();
+		pc.channels[0].close();
+		pc.channels[0].onclose?.();
+		expect(disconnected).toHaveBeenCalledExactlyOnceWith('remote-device');
 	});
 
 	test('outgoing candidate authentication cannot put ICE ahead of its local offer', async () => {

@@ -25,7 +25,7 @@ import { saveRoomMessages } from '$lib/storage/messages';
 import { remotePeerOwnsMessage } from './ownership';
 import { applyReaction } from './reactions';
 import { verifyOrigin } from '$lib/crypto/origin';
-import { paginateSyncMessages } from './sync';
+import { missingSyncMessages, paginateSyncMessages } from './sync';
 import { isExpired, validTimer, validTtl, withoutExpired } from '$lib/disappearing';
 import type { Message } from '$lib/types/message';
 import type { MediaAbort, MediaAccept, MediaOffer } from '$lib/media/transfer';
@@ -39,7 +39,7 @@ import { toast } from 'svelte-sonner';
 type SendToPeer = (peerId: string, message: TypedP2PMessage) => void | Promise<void>;
 let sendToPeerFn: SendToPeer | null = null;
 
-export function setSendToPeerFn(fn: SendToPeer): void {
+export function setSendToPeerFn(fn: SendToPeer | null): void {
 	sendToPeerFn = fn;
 }
 
@@ -106,7 +106,7 @@ function readLifetime(
 /**
  * Route P2P message to appropriate handler
  */
-export function routeP2PMessage(message: TypedP2PMessage, peerId: string): void {
+export function routeP2PMessage(message: TypedP2PMessage, peerId: string): void | Promise<void> {
 	try {
 		switch (message.type) {
 			case 'chat':
@@ -116,11 +116,9 @@ export function routeP2PMessage(message: TypedP2PMessage, peerId: string): void 
 				handleTypingMessage(message, peerId);
 				break;
 			case 'sync-request':
-				void handleSyncRequest(message, peerId);
-				break;
+				return handleSyncRequest(message, peerId);
 			case 'sync-response':
-				void handleSyncResponse(message, peerId);
-				break;
+				return handleSyncResponse(message, peerId);
 			case 'user-connected':
 				handleUserConnected(message, peerId);
 				break;
@@ -216,14 +214,17 @@ function handleChatMessage(message: ChatMessage, peerId: string): void {
 	acknowledge(peerId, targetRoomId, messageObj.id);
 
 	// Clear the typing indicator for this peer since they sent a message
-	drafts.clearDraft(peerId);
+	drafts.setDraft(peerId, '', '', timestamp);
 }
 
 /**
  * A media offer arrived: place a Media message in the stream so the
  * receiver sees the incoming item with progress; the engine moves the bytes.
  */
-function handleMediaOffer(offer: MediaOffer, peerId: string): boolean {
+function handleMediaOffer(
+	offer: Extract<TypedP2PMessage, { type: 'media-offer' }>,
+	peerId: string
+): boolean {
 	// Place the message in the cryptographically-bound session room, not the
 	// attacker-settable offer.roomId. Drop offers that claim a different room;
 	// returning false makes the caller skip the transfer engine too.
@@ -259,7 +260,8 @@ function handleMediaOffer(offer: MediaOffer, peerId: string): boolean {
 		edited: false,
 		edit_timestamp: null,
 		original_content: null,
-		reply_to: null,
+		reply_to:
+			typeof offer.replyTo === 'string' && offer.replyTo.length <= 128 ? offer.replyTo : null,
 		reactions: {},
 		mentions: [],
 		local_timestamp: Date.now(),
@@ -282,6 +284,7 @@ function handleMediaOffer(offer: MediaOffer, peerId: string): boolean {
 	};
 	messages.addMessage(targetRoomId, messageObj);
 	void saveRoomMessages(targetRoomId, messages.getRoomMessages(targetRoomId));
+	keepOrigin(targetRoomId, messageObj.id, offer.origin);
 	return true;
 }
 
@@ -300,11 +303,7 @@ function handleTypingMessage(message: TypingMessage, peerId: string): void {
 	}
 
 	// Update drafts store
-	if (content && content.trim() !== '') {
-		drafts.setDraft(peerId, displayName, content);
-	} else {
-		drafts.clearDraft(peerId);
-	}
+	if (typeof content === 'string') drafts.setDraft(peerId, displayName, content, message.timestamp);
 }
 
 /**
@@ -316,20 +315,32 @@ async function handleSyncRequest(message: SyncRequestMessage, peerId: string): P
 
 	try {
 		// Expired messages are gone even if the sweep has not run yet.
-		const roomMessages = withoutExpired(messages.getRoomMessages(roomId)).kept;
+		const snapshot = messages.getRoomMessages(roomId);
+		const roomMessages = withoutExpired(snapshot).kept;
 		// Keep this room's connection while awaiting pages; a room switch may
 		// replace the global callback before the previous history finishes.
 		const send = sendToPeerFn;
-		if (send) {
-			for (const page of paginateSyncMessages(roomMessages)) {
-				const syncResponse: SyncResponseMessage = {
-					type: 'sync-response',
-					roomId,
-					messages: page,
-					timestamp: Date.now()
-				};
-				await send(peerId, syncResponse);
-			}
+		if (!send) return;
+		const pending = message.summary
+			? await missingSyncMessages(message, roomMessages)
+			: roomMessages;
+		if (!pending.length || send !== sendToPeerFn || get(currentRoomId) !== roomId) return;
+		const timers = snapshot.filter((m) => m.timer !== undefined);
+		for (const page of paginateSyncMessages(pending)) {
+			if (send !== sendToPeerFn || get(currentRoomId) !== roomId) return;
+			// Hashing or backpressure can span an expiry. Matched timers
+			// still date unsigned copies, even when omitted from the page.
+			const now = Date.now();
+			const latest = messages.getRoomMessages(roomId);
+			const currentTimers =
+				latest === snapshot ? timers : latest.filter((m) => m.timer !== undefined);
+			const live = page.filter(
+				(m) =>
+					!isExpired(m, now, timers) &&
+					(currentTimers === timers || !isExpired(m, now, currentTimers))
+			);
+			if (live.length)
+				await send(peerId, { type: 'sync-response', roomId, messages: live, timestamp: now });
 		}
 	} catch (error) {
 		console.error('[P2P Handler] Error handling sync request:', error);

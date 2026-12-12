@@ -12,8 +12,7 @@
  */
 
 import type { DeviceIdentity, KemIdentity } from './identity';
-import { createDeviceIdentity, createKemIdentity, deviceIdFromSpki } from './identity';
-import { kemKeypair } from './kem';
+import { createDeviceIdentity, deviceIdFromSpki } from './identity';
 import { deriveRoomKeys, importRoomKeyMaterial, type RoomKeys } from './keys';
 import { LockedError, activeLockKey, lockNow, setActiveLockKey } from './lock';
 import { lp } from './lp';
@@ -743,7 +742,10 @@ async function sealKemRecord(kem: KemIdentity): Promise<StoredKemIdentity> {
 	return { wrapKey, wrappedSeed, nonce };
 }
 
-async function openKemRecord(stored: StoredKemIdentity): Promise<KemIdentity> {
+async function openKemRecord(
+	stored: StoredKemIdentity,
+	kemKeypair: typeof import('./kem').kemKeypair
+): Promise<KemIdentity> {
 	const seed = new Uint8Array(
 		await crypto.subtle.decrypt(
 			{
@@ -764,11 +766,12 @@ export async function saveKemIdentity(kem: KemIdentity): Promise<void> {
 }
 
 export async function loadKemIdentity(): Promise<KemIdentity | null> {
+	const { kemKeypair } = await import('./kem-identity');
 	const stored = await withStore<StoredKemIdentity | undefined>(DEVICE, 'readonly', (s) =>
 		s.get('kem-identity')
 	);
 	if (!stored) return null;
-	return openKemRecord(stored);
+	return openKemRecord(stored, kemKeypair);
 }
 
 /**
@@ -783,6 +786,7 @@ export async function loadKemIdentity(): Promise<KemIdentity | null> {
  * decrypted instead.
  */
 export async function getOrCreateKemIdentity(): Promise<KemIdentity> {
+	const { createKemIdentity, kemKeypair } = await import('./kem-identity');
 	const candidate = createKemIdentity();
 	const candidateRecord = await sealKemRecord(candidate);
 	const db = await openDb();
@@ -806,7 +810,7 @@ export async function getOrCreateKemIdentity(): Promise<KemIdentity> {
 		db.close();
 	}
 	if (winner === candidateRecord) return candidate;
-	return openKemRecord(winner);
+	return openKemRecord(winner, kemKeypair);
 }
 
 /**

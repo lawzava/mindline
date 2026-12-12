@@ -6,7 +6,6 @@
  */
 
 import { toB64url } from './b64';
-import { generateKemSeed, kemKeypair } from './kem';
 
 export interface DeviceIdentity {
 	deviceId: string;
@@ -27,11 +26,6 @@ export interface KemIdentity {
 	publicKey: Uint8Array;
 	/** 32-byte X-Wing seed; in memory only, persisted wrapped. */
 	seed: Uint8Array;
-}
-
-export function createKemIdentity(): KemIdentity {
-	const seed = generateKemSeed();
-	return { publicKey: kemKeypair(seed).publicKey, seed };
 }
 
 export async function deviceIdFromSpki(spki: Uint8Array): Promise<string> {

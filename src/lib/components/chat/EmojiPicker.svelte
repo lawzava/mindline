@@ -56,7 +56,7 @@
 				{...props}
 				variant="ghost"
 				size="icon"
-				class="h-7 w-7 opacity-0 group-hover:opacity-100 transition-opacity"
+				class="h-7 w-7 opacity-0 group-hover:opacity-100 focus-visible:opacity-100 transition-opacity"
 			>
 				<Smile class="h-4 w-4" />
 				<span class="sr-only">Add reaction</span>

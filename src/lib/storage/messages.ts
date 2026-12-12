@@ -23,7 +23,7 @@ import { loadRoomKeys } from '$lib/crypto/keystore';
 import type { RoomKeys } from '$lib/crypto/keys';
 import type { Message } from '$lib/types/message';
 import { deleteBlob } from '$lib/media/blob-store';
-import { trimKeepingTimer, withoutExpired } from '$lib/disappearing';
+import { isExpired, trimKeepingTimer, withoutExpired } from '$lib/disappearing';
 
 const DB_NAME = 'mindline-messages';
 const DB_VERSION = 1;
@@ -92,8 +92,16 @@ async function withStore<T>(
 // in-flight save can never resurrect a page that a later clear (burn)
 // deleted.
 const opQueues = new Map<string, Promise<unknown>>();
+interface SaveBatch {
+	latest: Map<string, Message>;
+	supersededMedia: Set<Message>;
+	done: Promise<void>;
+}
+const queuedSaves = new Map<string, SaveBatch>();
 
 function serialize<T>(roomId: string, op: () => Promise<T>): Promise<T> {
+	// Any intervening operation (including a load or clear) is a barrier.
+	queuedSaves.delete(roomId);
 	const prev = opQueues.get(roomId) ?? Promise.resolve();
 	const next = prev.then(op, op);
 	opQueues.set(
@@ -160,10 +168,12 @@ async function writePage(keys: RoomKeys, roomId: string, messages: Message[]): P
 
 /** Delete the stored media of expired messages; best-effort, like the page write. */
 async function deleteExpiredMedia(roomId: string, expired: Message[]): Promise<void> {
-	for (const msg of expired) {
-		if (!msg.attachment) continue;
+	const transfers = new Set(
+		expired.flatMap((m) => (m.attachment ? [m.attachment.transferId] : []))
+	);
+	for (const transferId of transfers) {
 		try {
-			await deleteBlob(roomId, msg.attachment.transferId);
+			await deleteBlob(roomId, transferId);
 		} catch {
 			console.warn(`[storage] could not delete expired media in ${roomId}`);
 		}
@@ -238,21 +248,55 @@ export function loadRoomMessages(roomId: string): Promise<Message[]> {
 }
 
 export function saveRoomMessages(roomId: string, inMemory: Message[]): Promise<void> {
-	return serialize(roomId, async () => {
-		const keys = await roomKeysFor(roomId);
-		if (!keys) return; // no k_storage: nothing is ever persisted in plaintext
+	let batch = queuedSaves.get(roomId);
+	if (!batch) {
+		const latest = new Map<string, Message>();
+		const supersededMedia = new Set<Message>();
+		const done = serialize(roomId, () => {
+			// A barrier may already have queued a different batch behind us.
+			if (queuedSaves.get(roomId) === batch) queuedSaves.delete(roomId);
+			return writeBatch(roomId, latest, supersededMedia);
+		});
+		batch = { latest, supersededMedia, done };
+		queuedSaves.set(roomId, batch);
+	}
+	for (const msg of inMemory) {
+		const previous = batch.latest.get(msg.id);
+		if (previous?.attachment && previous !== msg) batch.supersededMedia.add(previous);
+		batch.latest.set(msg.id, msg);
+	}
+	return batch.done;
+}
 
-		const existing = await readPage(keys, roomId);
-		const { kept, expired } = withoutExpired(
-			merge(inMemory, existing).sort((a, b) => a.timestamp - b.timestamp)
-		);
-		try {
-			await writePage(keys, roomId, trimKeepingTimer(kept, MAX_STORED_MESSAGES));
-		} catch {
-			/* quota exceeded: history persistence is best-effort */
+async function writeBatch(
+	roomId: string,
+	latest: Map<string, Message>,
+	supersededMedia: Set<Message>
+): Promise<void> {
+	const keys = await roomKeysFor(roomId);
+	if (!keys) return; // no k_storage: nothing is ever persisted in plaintext
+
+	const existing = await readPage(keys, roomId);
+	const all = merge([...latest.values()], existing).sort((a, b) => a.timestamp - b.timestamp);
+	const now = Date.now();
+	const { kept, expired } = withoutExpired(all, now);
+	// A newer snapshot can replace an expired attachment before this
+	// batch starts. Its blob still needs the ordinary expiry sweep.
+	for (const msg of existing) {
+		if (msg.attachment && latest.has(msg.id)) supersededMedia.add(msg);
+	}
+	if (supersededMedia.size) {
+		const timers = all.filter((m) => m.timer !== undefined);
+		for (const msg of supersededMedia) {
+			if (isExpired(msg, now, timers)) expired.push(msg);
 		}
-		await deleteExpiredMedia(roomId, expired);
-	});
+	}
+	try {
+		await writePage(keys, roomId, trimKeepingTimer(kept, MAX_STORED_MESSAGES));
+	} catch {
+		/* quota exceeded: history persistence is best-effort */
+	}
+	await deleteExpiredMedia(roomId, expired);
 }
 
 export function clearRoomMessages(roomId: string): Promise<void> {

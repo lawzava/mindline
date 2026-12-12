@@ -1,4 +1,6 @@
 import { toast } from 'svelte-sonner';
+import { get } from 'svelte/store';
+import { admission } from '$lib/p2p/admission';
 import { recentRooms } from '$lib/stores/recent-rooms';
 
 // The open room's key fragment, loaded from the keystore on entry so that a
@@ -53,9 +55,12 @@ export async function shareInvite(): Promise<void> {
 }
 
 export async function copyInvite(url = inviteUrl()): Promise<void> {
+	const copied = get(admission).approving
+		? 'Invite link copied!'
+		: 'Invite link copied! Anyone with the link can join.';
 	try {
 		await navigator.clipboard.writeText(url);
-		toast.success('Invite link copied! Anyone with this link can read the room.');
+		toast.success(copied);
 		return;
 	} catch {
 		// Modern clipboard API failed - try legacy fallback
@@ -73,7 +78,7 @@ export async function copyInvite(url = inviteUrl()): Promise<void> {
 		textArea.select();
 		const success = document.execCommand('copy');
 		if (success) {
-			toast.success('Invite link copied! Anyone with this link can read the room.');
+			toast.success(copied);
 		} else {
 			toast.error('Failed to copy link');
 		}

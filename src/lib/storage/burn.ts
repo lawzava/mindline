@@ -13,7 +13,7 @@ import { burnRoom } from '$lib/crypto/keystore';
 import { burnRoomBlobs } from '$lib/media/blob-store';
 import { clearRoomMessages } from './messages';
 import { markBurned } from './tombstone';
-import { forgetRoster } from '$lib/p2p/admission';
+import { forgetRoster } from './roster';
 
 /** The service worker keeps visited pages for offline use (src/service-worker.js). */
 export async function forgetOfflinePage(roomId: string): Promise<void> {

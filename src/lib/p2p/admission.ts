@@ -10,6 +10,7 @@
  */
 
 import { writable } from 'svelte/store';
+import { rosterKey, vouchersKey } from '$lib/storage/roster';
 import {
 	ADMIT_LIMIT,
 	CHAINS,
@@ -21,6 +22,9 @@ import {
 	type Voucher
 } from './roster';
 import type { PeerTransport, TypedP2PMessage } from './types';
+
+// Keep the P2P barrel's existing export without pulling admission into burn.
+export { forgetRoster } from '$lib/storage/roster';
 
 export interface WaitingPeer {
 	name: string;
@@ -73,21 +77,12 @@ const NOTICE_BUDGET = 8;
 const NOTICE_WINDOW_MS = 10_000;
 /** Vouchers per member the host confirms into the chain each session. */
 const CONFIRM_BUDGET = 8;
-const rosterKey = (roomId: string) => `mindline_roster:${roomId}`;
-const vouchersKey = (roomId: string) => `mindline_vouchers:${roomId}`;
-
-export function forgetRoster(roomId: string): void {
-	try {
-		localStorage.removeItem(rosterKey(roomId));
-		localStorage.removeItem(vouchersKey(roomId));
-	} catch {
-		/* storage blocked */
-	}
-}
 
 type SignFields = RosterLink & { device: string; action: RosterAction; salt?: string };
 
 interface AdmissionDeps {
+	signal?: AbortSignal;
+	onMembershipChange?: (selfIn: boolean, admitted: (id: string) => boolean) => void;
 	roomId: string;
 	deviceId: string;
 	sign: (fields: SignFields) => Promise<RosterOp>;
@@ -112,7 +107,7 @@ interface AdmissionDeps {
 
 export class AdmissionController {
 	private readonly roster: Roster;
-	/** Connected devices the roster does not admit, oldest first. */
+	/** Verified peers awaiting their admission or ours, oldest first. */
 	private readonly waiting = new Map<string, WaitingPeer>();
 	/** Turned away this session: no new prompt, even after reconnecting. */
 	private readonly dismissed = new Set<string>();
@@ -153,6 +148,7 @@ export class AdmissionController {
 				this.persist();
 			}
 		}
+		if (this.deps.signal?.aborted) return;
 		sessionStorage.removeItem(NEW_ROOM_KEY);
 		this.publish();
 	}
@@ -201,7 +197,7 @@ export class AdmissionController {
 		if (!this.roster.anchored) return true;
 		const member = this.isAdmitted(deviceId);
 		if (this.roster.known) await this.notify(deviceId, member ? 'admitted' : 'pending');
-		if (member) {
+		if (this.amMember && this.isAdmitted(deviceId)) {
 			// Members get the chain over any transport (relay included), so a
 			// member that was offline learns of removals from whoever it meets.
 			if (this.roster.known) {
@@ -209,10 +205,26 @@ export class AdmissionController {
 			}
 			return true;
 		}
-		if (this.waiting.size >= MAX_WAITING && !this.waiting.has(deviceId)) return false;
+		// Known members await our approval, not a place in the guest queue.
+		if (
+			!this.isAdmitted(deviceId) &&
+			this.waiting.size >= MAX_WAITING &&
+			!this.waiting.has(deviceId)
+		)
+			return false;
 		this.waiting.set(deviceId, { name, transport });
 		this.publish();
 		return false;
+	}
+
+	/** A later signed hello can rename a request, never create or admit one. */
+	renameWaitingPeer(deviceId: string, name: string): void {
+		const pending = this.waiting.get(deviceId);
+		if (!pending) return;
+		const next = name.slice(0, 64).trim() || 'Anonymous';
+		if (pending.name === next) return;
+		this.waiting.set(deviceId, { ...pending, name: next });
+		this.publish();
 	}
 
 	onPeerGone(deviceId: string): void {
@@ -392,8 +404,9 @@ export class AdmissionController {
 		this.publish();
 	}
 
-	/** Connected devices the roster now admits get the usual welcome here too. */
+	/** Keep verified members queued until our own admission makes presence visible. */
 	private async welcomeNewMembers(): Promise<void> {
+		if (!this.amMember) return;
 		for (const [id, waiting] of [...this.waiting]) {
 			if (!this.isAdmitted(id)) continue;
 			this.waiting.delete(id);
@@ -430,6 +443,7 @@ export class AdmissionController {
 	}
 
 	private persist(): void {
+		if (this.deps.signal?.aborted) return;
 		try {
 			localStorage.setItem(rosterKey(this.deps.roomId), JSON.stringify(this.roster.ops()));
 			localStorage.setItem(vouchersKey(this.deps.roomId), JSON.stringify(this.roster.vouchers()));
@@ -439,6 +453,7 @@ export class AdmissionController {
 	}
 
 	private publish(): void {
+		if (this.deps.signal?.aborted) return;
 		const me = this.deps.deviceId;
 		let self: AdmissionState['self'] = 'in';
 		if (this.roster.anchored && !this.amMember) {
@@ -452,6 +467,7 @@ export class AdmissionController {
 				if (!this.dismissed.has(id)) pending.set(id, waiting);
 			}
 		}
+		this.deps.onMembershipChange?.(self === 'in', (id) => this.isAdmitted(id));
 		admission.set({
 			approving: this.roster.approving,
 			anchored: this.roster.anchored,

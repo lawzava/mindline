@@ -8,17 +8,19 @@
 		currentRoomMessages,
 		messages,
 		user,
-		drafts,
 		mediaConsent,
 		recentRooms,
-		peerNames
+		peerNames,
+		connectedPeers
 	} from '$lib/stores';
-	import { senderHue } from '$lib/utils';
+	import { peopleLabel } from '$lib/presence';
+	import LiveDraft from '$lib/components/chat/LiveDraft.svelte';
 	import { clearRoomMessages, loadRoomMessages, saveRoomMessages } from '$lib/storage/messages';
 	import { burnRoomData } from '$lib/storage/burn';
 	import { burnRoomBlobs } from '$lib/media/blob-store';
 	import {
 		initializeP2P,
+		JoinRejectedError,
 		disconnectP2P,
 		applyReaction,
 		broadcastChat,
@@ -113,12 +115,8 @@
 	// Each entry into the room gets a number; stepping back ends the current
 	// one, so an entry still awaiting keys or signaling cannot go live later.
 	let entry = 0;
-	let liveEntry = 0;
+	let rejection = $state('');
 	let destroyed = false;
-
-	// Debounced typing broadcast to reduce network traffic
-	let typingDebounceTimer: ReturnType<typeof setTimeout> | null = null;
-	const TYPING_DEBOUNCE_MS = 100; // Debounce typing broadcasts
 
 	// A burn in another tab must evacuate this one too: its in-memory keys
 	// would otherwise re-persist the history the burn just deleted.
@@ -131,13 +129,14 @@
 		}
 		// A locked device opens nothing: the layout shows the lock instead,
 		// and this page mounts again once the passkey opens it (§4).
-		if ((await lockReady()) === 'locked') return;
+		if ((await lockReady()) === 'locked' || destroyed) return;
 
 		try {
 			burnChannel = new BroadcastChannel('mindline_burn');
 			burnChannel.onmessage = async (event) => {
 				if (!roomId || event.data?.roomId !== roomId) return;
 				const burnedRoomId = roomId;
+				entry++;
 				disconnectP2P();
 				try {
 					// A write may have committed after the other tab deleted its media,
@@ -162,6 +161,7 @@
 		if (!$user.initialized) {
 			user.initialize($user.name || 'Anonymous', crypto.randomUUID());
 		}
+		waitingName = $user.name === 'Anonymous' ? '' : $user.name;
 
 		const id = roomId;
 		if ((parseKeyFragment(window.location.hash) || peekRoomKey(id)) && (await isBurned(id))) {
@@ -169,16 +169,17 @@
 			isLoading = false;
 			return;
 		}
-		await claimAndEnter(id);
+		if (!destroyed && id === roomId) await claimAndEnter(id);
 	});
 
 	/** Take the room's tab lock if free, then enter; otherwise wait politely. */
 	async function claimAndEnter(id: string) {
-		roomTab = await claimRoomTab(id, stepBack);
-		if (destroyed) {
-			roomTab?.release();
+		const tab = await claimRoomTab(id, stepBack);
+		if (destroyed || roomId !== id) {
+			tab?.release();
 			return;
 		}
+		roomTab = tab;
 		if (!roomTab) {
 			isOtherTab = true;
 			isLoading = false;
@@ -199,8 +200,8 @@
 	/** Load history and connect. Runs only while this tab holds the room. */
 	async function enterRoom(id: string) {
 		const mine = ++entry;
-		liveEntry = mine;
-		const current = () => mine === entry && !destroyed;
+		rejection = '';
+		const current = () => mine === entry && !destroyed && roomId === id;
 		try {
 			currentRoomId.set(id);
 
@@ -212,9 +213,9 @@
 			}
 
 			// Initialize P2P connection with environment-aware config
+			let p2pConfig = getP2PConfig();
+			const isMobile = isMobileDevice();
 			try {
-				let p2pConfig = getP2PConfig();
-				const isMobile = isMobileDevice();
 				if (isMobile) {
 					console.log('[Room] Mobile device detected - using optimized P2P config');
 				}
@@ -224,22 +225,15 @@
 					p2pConfig = { ...p2pConfig, ...getTestConfig() };
 				}
 				await initializeP2P(id, p2pConfig);
-				if (!current()) {
-					// Stepped back mid-connect. A newer entry of this tab may now own
-					// the session (the manager dedupes concurrent inits), so only a
-					// tab that no longer holds the room tears it down.
-					if (liveEntry === 0 || destroyed) disconnectP2P();
+				if (!current()) return;
+			} catch (error) {
+				if (!current()) return;
+				if (error instanceof JoinRejectedError) {
+					rejection = error.message;
+					disconnectP2P();
+					releaseRoom();
 					return;
 				}
-
-				// Setup mobile lifecycle handlers after successful P2P init
-				if (isMobile) {
-					setupVisibilityHandler(id, p2pConfig);
-					setupNetworkHandler(id, p2pConfig);
-				}
-				// Setup page lifecycle handlers for all devices (graceful cleanup)
-				setupPageLifecycleHandlers();
-			} catch (error) {
 				if (error instanceof LockedError) {
 					// Another tab turned the lock on: show the lock, not an empty room.
 					deviceLock.set('locked');
@@ -266,6 +260,12 @@
 					"P2P connection failed. Running in local mode - messages won't sync with others."
 				);
 			}
+			// A local session may later connect through the manual retry button.
+			if (isMobile) {
+				setupVisibilityHandler(id, p2pConfig);
+				setupNetworkHandler(id, p2pConfig);
+			}
+			setupPageLifecycleHandlers();
 		} catch (error) {
 			console.error('Failed to join room:', error);
 			toast.error('Failed to join room');
@@ -274,7 +274,7 @@
 			// Remember this room locally (for the landing "Recent rooms" list) once
 			// we're actually in it — never for the knocking state, where we have no
 			// key and never entered. The key fragment is stored so rejoin is one tap.
-			if (current() && !isKnocking && !isKeyMismatch) {
+			if (current() && !isKnocking && !isKeyMismatch && !rejection) {
 				// With the lock on, the key is saved sealed; the address bar must not
 				// keep a copy in browser history (§4). Invites still copy from the menu.
 				if (window.location.hash && isUnlocked()) {
@@ -288,14 +288,9 @@
 
 	/** Tear down this tab's live session; history stays on the device. */
 	function closeSession() {
-		if (typingDebounceTimer) {
-			clearTimeout(typingDebounceTimer);
-			typingDebounceTimer = null;
-		}
 		cleanupVisibilityHandler();
 		cleanupNetworkHandler();
 		cleanupPageLifecycleHandlers();
-		drafts.clearAll();
 		disconnectP2P();
 	}
 
@@ -309,7 +304,6 @@
 	function stepBack() {
 		roomTab = null;
 		entry++;
-		liveEntry = 0;
 		closeSession();
 		isOtherTab = true;
 		isLoading = false;
@@ -321,7 +315,7 @@
 		isOtherTab = false;
 		isLoading = true;
 		const tab = await takeOverRoomTab(id, stepBack);
-		if (destroyed) {
+		if (destroyed || roomId !== id) {
 			tab.release();
 			return;
 		}
@@ -481,9 +475,6 @@
 
 			// Broadcast via P2P
 			broadcastChat(content, messageId);
-
-			// Clear typing indicator
-			broadcastTyping('');
 		} finally {
 			isSending = false;
 		}
@@ -491,25 +482,14 @@
 
 	async function handleSendMedia(data: Uint8Array, meta: Parameters<typeof sendMediaMessage>[1]) {
 		try {
-			await sendMediaMessage(data, meta);
+			const target = replyTarget;
+			await sendMediaMessage(data, meta, target?.id);
+			if (replyTarget === target) replyTarget = null;
 		} catch (error) {
 			console.warn('[Room] media send refused:', error);
 			toast.error(error instanceof Error ? error.message : 'Could not send media');
 			throw error;
 		}
-	}
-
-	function handleTyping(content: string) {
-		// Clear any pending debounce
-		if (typingDebounceTimer) {
-			clearTimeout(typingDebounceTimer);
-		}
-
-		// Debounce the typing broadcast to reduce P2P message volume
-		typingDebounceTimer = setTimeout(() => {
-			broadcastTyping(content);
-			typingDebounceTimer = null;
-		}, TYPING_DEBOUNCE_MS);
 	}
 
 	async function copyRoomId() {
@@ -518,12 +498,29 @@
 		await copyInvite();
 	}
 
-	// Local-only room label + monogram tint, shared with the Recent Rooms list.
 	const roomEntry = $derived($recentRooms.find((r) => r.id === roomId));
-	const roomLabel = $derived(roomEntry?.name?.trim() || `${roomId?.slice(0, 8) ?? ''}...`);
-	const roomHue = $derived(roomId ? senderHue(roomId) : 262);
+	const people = $derived(peopleLabel($connectedPeers.map((id) => $peerNames.get(id))));
+	const roomLabel = $derived(
+		roomEntry?.name?.trim() || ($connectedPeers.length ? people : 'Your room')
+	);
+	let preferTogether = $state(false);
+	const together = $derived(preferTogether && $connectedPeers.length <= 1);
 
-	let menuName = $state($user.name);
+	let menuName = $derived($user.name);
+	let waitingName = $state('');
+
+	$effect(() => {
+		if ($admission.self !== 'waiting' || (waitingName.trim() || 'Anonymous') === $user.name) return;
+		const timer = setTimeout(saveWaitingName, 500);
+		return () => clearTimeout(timer);
+	});
+
+	function saveWaitingName() {
+		const next = waitingName.trim() || 'Anonymous';
+		if (next === $user.name) return;
+		user.setName(next);
+		announceName();
+	}
 	// Writable derived: seeds from the stored room label and stays in sync with
 	// it, while still accepting edits via bind:value in the menu.
 	let menuRoomName = $derived(roomEntry?.name ?? '');
@@ -551,31 +548,6 @@
 		action.catch((error) =>
 			toast.error(error instanceof Error ? error.message : 'That did not go through')
 		);
-	}
-
-	// First-join name: people talk to a name, not "Anonymous". Asked once,
-	// inline above the composer, never as a gate in front of the room.
-	const NAME_PROMPT_KEY = 'mindline_name_prompt_done';
-	let namePromptDone = $state(true);
-	let firstName = $state('');
-	onMount(() => {
-		namePromptDone = localStorage.getItem(NAME_PROMPT_KEY) === '1';
-	});
-	const needsName = $derived(!namePromptDone && (!$user.name.trim() || $user.name === 'Anonymous'));
-
-	function finishNamePrompt() {
-		namePromptDone = true;
-		localStorage.setItem(NAME_PROMPT_KEY, '1');
-	}
-
-	function saveFirstName(event: SubmitEvent) {
-		event.preventDefault();
-		const name = firstName.trim().slice(0, 64);
-		if (!name) return;
-		user.setName(name);
-		menuName = name;
-		announceName();
-		finishNamePrompt();
 	}
 
 	async function leaveRoom(burn: boolean) {
@@ -673,6 +645,19 @@
 			<p class="text-sm">Joining room...</p>
 		</div>
 	</div>
+{:else if rejection}
+	<div class="flex flex-1 flex-col items-center justify-center gap-3 p-4">
+		<p role="alert" class="text-lg font-medium">{rejection}</p>
+		<Button
+			onclick={() => {
+				if (!roomId) return;
+				isLoading = true;
+				rejection = '';
+				void claimAndEnter(roomId);
+			}}>Try again</Button
+		>
+		<Button variant="outline" onclick={() => goto('/')}>Back to start</Button>
+	</div>
 {:else if isKnocking}
 	<div class="flex flex-1 items-center justify-center p-4" data-testid="knocking-state">
 		<div class="flex max-w-sm flex-col items-center gap-3 text-center">
@@ -709,6 +694,33 @@
 				<Button onclick={useHere}>Use here</Button>
 				<Button variant="outline" onclick={() => goto('/')}>Back to start</Button>
 			</div>
+		</div>
+	</div>
+{:else if $admission.self === 'waiting'}
+	<div
+		class="flex flex-1 items-center justify-center p-5 text-center"
+		data-testid="admission-waiting"
+	>
+		<div class="max-w-sm space-y-4">
+			<h1 class="text-2xl font-semibold tracking-tight">Waiting for approval</h1>
+			<p class="text-muted-foreground">
+				Keep this page open. The conversation will appear when someone lets you in.
+			</p>
+			<label class="block space-y-1 text-left text-sm font-medium">
+				<span>Your name (optional)</span>
+				<Input
+					bind:value={waitingName}
+					placeholder="Anonymous"
+					maxlength={64}
+					onblur={saveWaitingName}
+					onkeydown={(e) => {
+						if (e.key === 'Enter' && !e.isComposing) e.currentTarget.blur();
+					}}
+				/>
+			</label>
+			<Button variant="outline" onclick={() => leaveRoom(false)} data-testid="leave-room-btn"
+				>Back to start</Button
+			>
 		</div>
 	</div>
 {:else if $admission.self === 'removed' || $admission.self === 'denied'}
@@ -750,8 +762,8 @@
 {:else}
 	<div class="mx-auto flex w-full max-w-3xl flex-1 flex-col overflow-hidden min-h-0">
 		<!-- Room header: one row of chrome above the stream. -->
-		<div class="elevate-bar z-10 border-b border-border bg-background">
-			<div class="flex h-14 items-center gap-1 px-1 sm:px-2">
+		<div class="z-10 shrink-0 border-b border-border bg-background">
+			<div class="flex min-h-16 items-center gap-0 px-1 py-1 sm:gap-1 sm:px-2">
 				<Button
 					variant="ghost"
 					size="icon"
@@ -762,24 +774,17 @@
 				>
 					<ChevronLeft class="h-5 w-5" />
 				</Button>
-				<span
-					class="peer-shade peer-name ml-0.5 grid h-9 w-9 shrink-0 place-items-center rounded-full text-sm font-semibold"
-					style={`--u-hue:${roomHue}`}
-					aria-hidden="true"
-				>
-					{roomLabel.charAt(0).toUpperCase()}
-				</span>
 				<div class="ml-1 flex min-w-0 flex-1 flex-col items-start leading-tight">
 					<button
 						onclick={copyRoomId}
 						aria-label="Copy invite link"
 						title="Tap to copy the invite link"
-						class="max-w-full truncate rounded-sm text-sm font-semibold outline-ring/50 hover:text-primary"
+						class="max-w-full truncate rounded-sm text-base font-semibold tracking-tight outline-ring/50 hover:text-primary"
 						data-testid="copy-room-btn"
 					>
 						{roomLabel}
 					</button>
-					<div class="flex max-w-full items-center gap-2">
+					<div class="flex max-w-full flex-wrap items-center gap-x-2">
 						<ConnectionStatus />
 						{#if timer}
 							<span
@@ -813,9 +818,28 @@
 					>
 						<EllipsisVertical class="h-4 w-4" />
 					</Popover.Trigger>
-					<Popover.Content class="w-64 p-3" side="bottom" align="end">
+					<Popover.Content
+						class="max-h-[min(75dvh,42rem)] w-72 max-w-[94vw] overflow-y-auto p-4"
+						side="bottom"
+						align="end"
+					>
 						<div class="space-y-3">
-							<div class="space-y-1.5">
+							<div class="space-y-2">
+								<p class="text-xs font-medium text-muted-foreground">Room {roomId?.slice(0, 8)}…</p>
+								<div role="group" aria-label="Layout" class="flex rounded-lg bg-muted p-1 text-sm">
+									{#each ['Conversation', 'Together'] as layout}
+										<button
+											class="min-h-10 flex-1 rounded-md aria-pressed:bg-background aria-pressed:font-medium aria-pressed:shadow-sm"
+											aria-pressed={preferTogether === (layout === 'Together')}
+											onclick={() => (preferTogether = layout === 'Together')}>{layout}</button
+										>
+									{/each}
+								</div>
+								<p class="text-xs text-muted-foreground">
+									Together keeps two writing areas open. Groups use Conversation.
+								</p>
+							</div>
+							<div class="space-y-1.5" data-testid="name-prompt">
 								<label for="display-name" class="text-xs font-medium text-muted-foreground">
 									Your name
 								</label>
@@ -824,6 +848,8 @@
 									type="text"
 									placeholder="Your name"
 									aria-label="Your display name"
+									maxlength={64}
+									autocomplete="nickname"
 									bind:value={menuName}
 									onblur={saveMenuName}
 									onkeydown={(e) => e.key === 'Enter' && saveMenuName()}
@@ -952,6 +978,7 @@
 
 		<!-- Messages area -->
 		<MessageList
+			{together}
 			messages={$currentRoomMessages}
 			onEdit={handleEdit}
 			onDelete={handleDelete}
@@ -985,26 +1012,6 @@
 			</div>
 		{/each}
 
-		{#if needsName}
-			<form
-				class="flex items-center gap-2 border-t border-border bg-background px-3 py-2"
-				onsubmit={saveFirstName}
-				data-testid="name-prompt"
-			>
-				<label for="first-name" class="shrink-0 text-sm text-muted-foreground">Your name</label>
-				<Input
-					id="first-name"
-					bind:value={firstName}
-					placeholder="How others see you"
-					maxlength={64}
-					autocomplete="nickname"
-					class="h-9 min-w-0 flex-1"
-				/>
-				<Button type="submit" size="sm" disabled={!firstName.trim()}>Save</Button>
-				<Button type="button" variant="ghost" size="sm" onclick={finishNamePrompt}>Later</Button>
-			</form>
-		{/if}
-
 		{#if $admission.forked}
 			<div
 				class="border-t border-border bg-destructive/10 px-4 py-2 text-sm text-destructive"
@@ -1016,53 +1023,66 @@
 		{/if}
 
 		<!-- People waiting to be let in (§3.8): one tap, while they are here. -->
-		{#each [...$admission.pending] as [deviceId, waiting] (deviceId)}
+		{#if $admission.pending.size && !$admission.forked}
 			<div
-				class="flex items-center gap-2 border-t border-border bg-muted/40 px-4 py-2 text-sm"
-				data-testid="admission-request"
+				class="max-h-[40dvh] shrink-0 overflow-y-auto border-t border-border bg-muted/40"
+				aria-live="polite"
 			>
-				<!-- Names are self-chosen: show a device fingerprint, and say so when
+				{#each [...$admission.pending] as [deviceId, waiting] (deviceId)}
+					<div
+						class="flex flex-wrap items-center gap-2 px-4 py-4 text-sm sm:py-5"
+						data-testid="admission-request"
+					>
+						<!-- Names are self-chosen: show a device fingerprint, and say so when
 				     the name matches someone already here. -->
-				<span class="min-w-0 flex-1 truncate">
-					<strong>{waiting.name}</strong>
-					<span class="text-xs tabular-nums text-muted-foreground"
-						>· {deviceId.slice(0, 4)} {deviceId.slice(4, 8)}</span
-					>
-					wants to join
-					{#if [...$peerNames.values()].some((n) => n.trim().toLowerCase() === waiting.name
-								.trim()
-								.toLowerCase())}
-						<span class="text-xs text-destructive">(same name as someone here)</span>
-					{/if}
-				</span>
-				<Button size="sm" onclick={() => admissionAction(admitPeer(deviceId))}>Let in</Button>
-				<!-- Only the host's refusal counts (§3.8); members simply leave it to others. -->
-				{#if $admission.host}
-					<Button size="sm" variant="ghost" onclick={() => admissionAction(denyPeer(deviceId))}
-						>Not now</Button
-					>
-				{/if}
+						<span class="min-w-0 grow basis-56 [overflow-wrap:anywhere]">
+							<strong><bdi>{waiting.name}</bdi></strong> wants to join
+							<span class="block text-xs tabular-nums text-muted-foreground"
+								>Device {deviceId.slice(0, 4)} {deviceId.slice(4, 8)}</span
+							>
+							{#if [...$peerNames.values()].some((n) => n.trim().toLowerCase() === waiting.name
+										.trim()
+										.toLowerCase())}
+								<span class="text-xs text-destructive">(same name as someone here)</span>
+							{/if}
+						</span>
+						<Button class="h-11" onclick={() => admissionAction(admitPeer(deviceId))}>Let in</Button
+						>
+						<!-- Only the host's refusal counts (§3.8); members simply leave it to others. -->
+						{#if $admission.host}
+							<Button
+								class="h-11"
+								variant="ghost"
+								onclick={() => admissionAction(denyPeer(deviceId))}>Not now</Button
+							>
+						{/if}
+					</div>
+				{/each}
 			</div>
-		{/each}
-
-		{#if $admission.self === 'waiting'}
-			<div
-				class="border-t border-border px-4 py-4 pb-[calc(1rem+env(safe-area-inset-bottom))] text-center text-sm text-muted-foreground"
-				data-testid="admission-waiting"
-			>
-				Waiting for the host to let you in.
-			</div>
-		{:else}
-			<!-- Message input -->
+		{/if}
+		<div class="shrink-0 border-t border-border" class:together>
+			{#if together}
+				<section
+					aria-label="Their writing"
+					class="min-w-0 bg-muted/30 px-4 py-2"
+					data-testid="together-peer"
+				>
+					<h2 class="truncate text-sm font-semibold">
+						{$connectedPeers.length ? people : 'Their writing'}
+					</h2>
+					<LiveDraft peerId={$connectedPeers[0] ?? null} />
+				</section>
+			{/if}
 			<MessageInput
+				{together}
 				onSend={handleSend}
 				onSendMedia={handleSendMedia}
-				onTyping={handleTyping}
+				onTyping={broadcastTyping}
 				{isSending}
 				replyTo={replyTarget}
 				onCancelReply={() => (replyTarget = null)}
 			/>
-		{/if}
+		</div>
 	</div>
 
 	<!-- Burn confirmation: the only destructive path, so it asks first. -->
@@ -1089,3 +1109,15 @@
 		</AlertDialog.Content>
 	</AlertDialog.Root>
 {/if}
+
+<style>
+	.together {
+		display: grid;
+		grid-template-columns: minmax(0, 1fr);
+	}
+	@media (min-width: 44rem) {
+		.together {
+			grid-template-columns: repeat(2, minmax(0, 1fr));
+		}
+	}
+</style>

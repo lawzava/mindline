@@ -20,7 +20,8 @@ import {
 	saveRatchetState,
 	saveRoomKeys
 } from '$lib/crypto/keystore';
-import { createDeviceIdentity, createKemIdentity } from '$lib/crypto/identity';
+import { createDeviceIdentity } from '$lib/crypto/identity';
+import { createKemIdentity } from '$lib/crypto/kem-identity';
 import { GenerationRatchet } from '$lib/p2p/ratchet';
 
 beforeEach(() => {
