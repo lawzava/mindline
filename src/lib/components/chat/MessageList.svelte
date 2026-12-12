@@ -143,10 +143,10 @@
 	}
 
 	function toBottom() {
-		requestAnimationFrame(() => {
-			if (!atBottom) return;
-			scrollRef?.scrollTo({ top: scrollRef.scrollHeight, behavior: 'instant' });
-		});
+		// Effects and ResizeObserver run after layout changes. Waiting another
+		// frame lets a queued scroll event see the new height at the old
+		// position and mistake incoming messages for a reader scrolling up.
+		if (atBottom) scrollRef?.scrollTo({ top: scrollRef.scrollHeight, behavior: 'instant' });
 	}
 
 	// Follow the stream only when the reader is already at the bottom
