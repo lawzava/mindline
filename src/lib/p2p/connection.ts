@@ -21,6 +21,7 @@ import type {
 } from './types';
 import { DEFAULT_CONFIG } from './types';
 import { CooldownGate } from './cooldown';
+import { selectedIcePath, type IcePath } from './ice-path';
 
 interface SignalingAuth {
 	deviceId: string;
@@ -408,6 +409,20 @@ export class P2PConnection {
 		return ids;
 	}
 
+	async getIcePath(deviceId: string): Promise<IcePath> {
+		const clientId = this.deviceToClient.get(deviceId);
+		const peer = clientId ? this.peers.get(clientId) : undefined;
+		if (!peer?.verified || peer.chat.readyState !== 'open') return;
+		try {
+			const stats = await peer.pc.getStats();
+			if (this.isCurrentPeer(peer) && peer.chat.readyState === 'open')
+				return selectedIcePath(stats);
+		} catch {
+			// Stats are optional and can fail during teardown.
+			return undefined;
+		}
+	}
+
 	/** Peers reachable over a verified open direct channel — the only ones
 	 *  eligible for media and sync (§3.5/§3.6). */
 	getDirectPeers(): string[] {
@@ -420,19 +435,21 @@ export class P2PConnection {
 		return ids;
 	}
 
-	broadcast(message: TypedP2PMessage): number {
+	broadcast(message: TypedP2PMessage, settled?: AbortSignal): number {
 		const send = async () => {
 			for (const deviceId of new Set(this.getConnectedPeers())) {
 				try {
-					await this.sendToPeerAsync(deviceId, message);
+					await this.sendToPeerAsync(deviceId, message, settled);
 				} catch (error) {
 					console.warn(`[P2P] broadcast failed to ${deviceId}:`, error);
 				}
 			}
 		};
-		void (message.type === 'typing' ? send() : this.queueReliableSend(send)).catch((error) => {
-			console.warn('[P2P] broadcast failed:', error);
-		});
+		void (message.type === 'typing' && !settled ? send() : this.queueReliableSend(send)).catch(
+			(error) => {
+				console.warn('[P2P] broadcast failed:', error);
+			}
+		);
 		return this.getConnectedPeers().filter((id) => this.isAdmitted(id)).length;
 	}
 
@@ -460,8 +477,12 @@ export class P2PConnection {
 	}
 
 	/** Called inside the reliable queue, or independently for lossy drafts. */
-	private async sendToPeerAsync(peerDeviceId: string, message: TypedP2PMessage): Promise<void> {
-		if (this.disposed || !this.isAdmitted(peerDeviceId)) return;
+	private async sendToPeerAsync(
+		peerDeviceId: string,
+		message: TypedP2PMessage,
+		settled?: AbortSignal
+	): Promise<void> {
+		if (settled?.aborted || this.disposed || !this.isAdmitted(peerDeviceId)) return;
 		const isDraft = message.type === 'typing';
 		const clientId = this.deviceToClient.get(peerDeviceId);
 		const peer = clientId ? this.peers.get(clientId) : undefined;
@@ -481,10 +502,16 @@ export class P2PConnection {
 				return;
 			wire = await this.session.sealMessage(message as unknown as Record<string, unknown>);
 		}
-		if (this.disposed || !this.isAdmitted(peerDeviceId)) return;
+		// A clear or new edit can overtake a repair while sealDraft awaits crypto.
+		if (settled?.aborted || this.disposed || !this.isAdmitted(peerDeviceId)) return;
 		if (peer?.verified && this.isCurrentPeer(peer)) {
-			// A clear must arrive even when the unordered draft channel drops packets.
-			const channel = message.type === 'typing' && message.content !== '' ? peer.eph : peer.chat;
+			const channel = isDraft && message.content !== '' && !settled ? peer.eph : peer.chat;
+			if (settled) {
+				// Skip optional repairs rather than crowd out reliable messages.
+				const bytes = new TextEncoder().encode(wire).length;
+				const limit = Math.min(peer.pc.sctp?.maxMessageSize || Infinity, 64 * 1024);
+				if (bytes > limit || channel.bufferedAmount + bytes > 64 * 1024) return;
+			}
 			if (channel.readyState === 'open') {
 				try {
 					channel.send(wire);

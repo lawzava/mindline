@@ -68,6 +68,8 @@ let joinRejected = false;
 let failedInit: { roomId: string; config?: Partial<P2PConfig> } | null = null;
 let clearRepeat: ReturnType<typeof setTimeout> | null = null;
 let draftTimer: ReturnType<typeof setTimeout> | null = null;
+let settleTimer: ReturnType<typeof setTimeout> | null = null;
+let repair: AbortController | null = null;
 let pendingDraft: string | null = null;
 let lastDraftAt = 0;
 
@@ -411,6 +413,7 @@ async function startSession(roomId: string, signal: AbortSignal, config?: Partia
 		if (p2pConnection?.hasLivePeers()) {
 			connection.setStatus('connected');
 		} else {
+			cancelDraft();
 			connection.setStatus('disconnected');
 		}
 		startReconnection(conn);
@@ -523,6 +526,7 @@ function signThenSend(
 }
 
 export function broadcastChat(content: string, messageId: string): void {
+	cancelDraft();
 	const userState = get(user);
 	const roomId = get(currentRoomId);
 
@@ -580,6 +584,16 @@ export function broadcastTyping(content: string): void {
 	}
 	if (clearRepeat) clearTimeout(clearRepeat);
 	clearRepeat = null;
+	cancelRepair();
+	settleTimer = setTimeout(() => {
+		settleTimer = null;
+		repair = new AbortController();
+		sendDraft(content, repair.signal);
+	}, 400);
+	throttleDraft(content);
+}
+
+function throttleDraft(content: string) {
 	if (draftTimer) {
 		pendingDraft = content;
 		return;
@@ -589,11 +603,19 @@ export function broadcastTyping(content: string): void {
 		draftTimer = null;
 		const latest = pendingDraft;
 		pendingDraft = null;
-		if (latest !== null) broadcastTyping(latest);
+		if (latest !== null) throttleDraft(latest);
 	}, 125);
 }
 
+function cancelRepair() {
+	if (settleTimer) clearTimeout(settleTimer);
+	settleTimer = null;
+	repair?.abort();
+	repair = null;
+}
+
 function cancelDraft() {
+	cancelRepair();
 	if (clearRepeat) clearTimeout(clearRepeat);
 	clearRepeat = null;
 	if (draftTimer) clearTimeout(draftTimer);
@@ -601,7 +623,7 @@ function cancelDraft() {
 	pendingDraft = null;
 }
 
-function sendDraft(content: string) {
+function sendDraft(content: string, settled?: AbortSignal) {
 	const userState = get(user);
 
 	if (!p2pConnection || !userState.initialized) {
@@ -617,7 +639,8 @@ function sendDraft(content: string) {
 		timestamp: lastDraftAt
 	};
 
-	p2pConnection.broadcast(message);
+	if (settled) p2pConnection.broadcast(message, settled);
+	else p2pConnection.broadcast(message);
 }
 
 /**

@@ -303,7 +303,8 @@ sealing and sending with hellos and grants, preserving the shared replay sequenc
 Minting and grant distribution use the same send queue. Before sending a
 message under a new generation, the sender first sends that destination's
 grant. Queues are bounded, and history sync awaits each page's send before
-submitting the next page. Drafts remain on the independent lossy channel.
+submitting the next page. Drafts use the independent lossy channel, except
+clears and the settled copy (§3.3).
 
 A member that sees an envelope it cannot decrypt at a known
 `g`, or a hello advertising a `gid` it lacks, sends
@@ -733,8 +734,11 @@ strict-direct peers are removed instead.
 | `eph`   | unordered, `maxRetransmits: 0`        | eph envelopes: drafts, presence |
 | `media-{transferId}` | ordered, reliable, in-band (DCEP, no renegotiation) | media chunks (§5) |
 
-An empty draft uses the reliable `chat` channel with the same `eph`
-envelope. Receivers ignore drafts older than the latest draft or clear.
+While typing, updates use `eph`. Clears and one fresh copy of the
+current draft after 400 ms of inactivity use reliable `chat`, still
+with the `eph` envelope. That copy is skipped, not retried, when it exceeds
+64 KiB or the peer's message limit, or when `chat` is congested. Receivers
+ignore drafts older than the latest draft or clear.
 
 Media channels MUST be closed by both sides after complete/abort; SCTP
 stream ids are recycled only after the close handshake, and close
@@ -898,8 +902,10 @@ envelope other than the relay-hello is rejected). The connection
 indicator shows relayed peers distinctly, including the post-ratchet
 stranded state ("key rotation pending direct connection", §1.4), with
 the relay-path metadata cost disclosed in PRIVACY.md. The v1 ECDH relay
-crypto and the plaintext compatibility path are deleted. UI degrades
-honestly ("direct connection needed for files").
+crypto and the plaintext compatibility path are deleted. The UI labels
+a confirmed non-relayed ICE path “direct”, a TURN-backed DataChannel
+“via TURN relay” and the signaling server's last-resort relay “via server”.
+The UI states that history and files need a direct or TURN connection.
 
 ### 3.7 Message authorization
 

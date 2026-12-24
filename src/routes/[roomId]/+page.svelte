@@ -961,7 +961,7 @@
 									<button
 										onclick={() => admissionAction(setChains(!$admission.chains))}
 										aria-pressed={$admission.chains}
-										title="Each message gets its own key, forgotten once used. Direct connections only; everyone needs the current version."
+										title="Each message gets its own key, forgotten once used. Requires a direct or TURN connection and the current version for everyone."
 										class="flex w-full items-center gap-2 rounded-md px-2 py-2 text-sm hover:bg-accent"
 										data-testid="chains-toggle"
 									>

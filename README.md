@@ -3,7 +3,7 @@
 Private peer-to-peer chat where you see each other's messages **as they are
 typed**, character by character. Open a link, you're in a room. No accounts,
 no message servers: messages travel browser-to-browser over WebRTC,
-end-to-end encrypted with a key that lives only in the invite link.
+end-to-end encrypted. The room's first key travels only in the invite link.
 
 [![CI](https://github.com/lawzava/mindline/actions/workflows/ci.yml/badge.svg)](https://github.com/lawzava/mindline/actions/workflows/ci.yml)
 [![License: AGPL v3](https://img.shields.io/badge/license-AGPL--3.0--only-blue.svg)](LICENSE)
@@ -12,8 +12,7 @@ end-to-end encrypted with a key that lives only in the invite link.
 > **[Try it live →](https://mindline.chat)** — open two windows and watch the
 > draft form in real time.
 
-<!-- Add a demo here: drop `docs/demo.gif` in the repo and uncomment.
-![Mindline live-typing demo](docs/demo.gif) -->
+![Two Mindline windows side by side. Tom types "yes, but I can't stay", deletes part of it and sends "yes, see you there" while Ana watches.](docs/demo.gif)
 
 ## How it works
 
@@ -22,8 +21,9 @@ end-to-end encrypted with a key that lives only in the invite link.
   any server. Whoever holds the link can read and write the room; nobody
   else can, including the people running the infrastructure.
 - **Everything on the wire is ciphertext.** Every message, live draft,
-  history sync, and media chunk is AES-256-GCM encrypted with keys derived
-  from the link key, signed with a per-device P-256 key. Room keys are
+  history sync, and media chunk is AES-256-GCM encrypted. The first room key
+  comes from the link; later ones are random. Sent messages are signed with a
+  per-device P-256 key, live drafts are not. New room keys are
   distributed with a hybrid **post-quantum** key exchange (X-Wing:
   X25519 + ML-KEM-768), so recorded traffic stays confidential against a
   future quantum computer. The signaling server arranges introductions and,
@@ -32,8 +32,10 @@ end-to-end encrypted with a key that lives only in the invite link.
   and form in the message stream as wet ink that dries into the sent
   message.
 - **Media is P2P too.** Files, photos (EXIF/GPS stripped by re-encode), and
-  voice notes transfer directly between browsers in encrypted 15 KiB chunks
-  with receiver consent. Nothing transits a server.
+  voice notes transfer directly between browsers in encrypted 15 KiB chunks.
+  Files over 5 MiB wait for the receiver to accept. Media never passes through
+  the signaling server. When no direct path exists, a TURN server carries the
+  encrypted traffic.
 - **History stays on devices.** Messages persist locally, encrypted at rest;
   new participants receive history from peers, encrypted. There is no server
   copy. Turn on disappearing messages and each device deletes them, media
@@ -63,8 +65,8 @@ one of them is a bug.
 - **Rendezvous metadata exists.** The signaling server sees a key-derived room name (not
   the ID in your link), device
   identifiers, IP addresses, and timing — not content, not names. Peers
-  connect directly, so room members see each other's IP addresses; on the
-  relay path the operator additionally sees the sending device id and the
+  usually connect directly, so room members see each other's IP addresses; on
+  the signaling relay path the operator additionally sees the sending device id and the
   size and timing of each ciphertext. Any CDN or reverse proxy fronting the
   app or the signaling host sees the same connection metadata.
 - **Classical signatures.** Message authenticity uses ECDSA P-256, which is
