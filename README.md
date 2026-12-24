@@ -3,7 +3,7 @@
 Private peer-to-peer chat where you see each other's messages **as they are
 typed**, character by character. Open a link, you're in a room. No accounts,
 no message servers: messages travel browser-to-browser over WebRTC,
-end-to-end encrypted with a key that lives only in the invite link.
+end-to-end encrypted. The room's first key travels only in the invite link.
 
 [![CI](https://github.com/lawzava/mindline/actions/workflows/ci.yml/badge.svg)](https://github.com/lawzava/mindline/actions/workflows/ci.yml)
 [![License: AGPL v3](https://img.shields.io/badge/license-AGPL--3.0--only-blue.svg)](LICENSE)
@@ -12,8 +12,7 @@ end-to-end encrypted with a key that lives only in the invite link.
 > **[Try it live →](https://mindline.chat)** — open two windows and watch the
 > draft form in real time.
 
-<!-- Add a demo here: drop `docs/demo.gif` in the repo and uncomment.
-![Mindline live-typing demo](docs/demo.gif) -->
+![Two Mindline windows side by side. Tom types "yes, but I can't stay", deletes part of it and sends "yes, see you there" while Ana watches.](docs/demo.gif)
 
 ## How it works
 
@@ -22,8 +21,9 @@ end-to-end encrypted with a key that lives only in the invite link.
   any server. Whoever holds the link can read and write the room; nobody
   else can, including the people running the infrastructure.
 - **Everything on the wire is ciphertext.** Every message, live draft,
-  history sync, and media chunk is AES-256-GCM encrypted with keys derived
-  from the link key, signed with a per-device P-256 key. Room keys are
+  history sync, and media chunk is AES-256-GCM encrypted. The first room key
+  comes from the link; later ones are random. Sent messages are signed with a
+  per-device P-256 key, live drafts are not. New room keys are
   distributed with a hybrid **post-quantum** key exchange (X-Wing:
   X25519 + ML-KEM-768), so recorded traffic stays confidential against a
   future quantum computer. The signaling server arranges introductions and,
