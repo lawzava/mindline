@@ -33,7 +33,8 @@ end-to-end encrypted. The room's first key travels only in the invite link.
   message.
 - **Media is P2P too.** Files, photos (EXIF/GPS stripped by re-encode), and
   voice notes transfer directly between browsers in encrypted 15 KiB chunks
-  with receiver consent. Nothing transits a server.
+  with receiver consent. Media never passes through the signaling server. When
+  no direct path exists, a TURN server carries the encrypted traffic.
 - **History stays on devices.** Messages persist locally, encrypted at rest;
   new participants receive history from peers, encrypted. There is no server
   copy. Turn on disappearing messages and each device deletes them, media
@@ -63,8 +64,8 @@ one of them is a bug.
 - **Rendezvous metadata exists.** The signaling server sees a key-derived room name (not
   the ID in your link), device
   identifiers, IP addresses, and timing — not content, not names. Peers
-  connect directly, so room members see each other's IP addresses; on the
-  relay path the operator additionally sees the sending device id and the
+  usually connect directly, so room members see each other's IP addresses; on
+  the signaling relay path the operator additionally sees the sending device id and the
   size and timing of each ciphertext. Any CDN or reverse proxy fronting the
   app or the signaling host sees the same connection metadata.
 - **Classical signatures.** Message authenticity uses ECDSA P-256, which is
