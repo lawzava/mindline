@@ -32,9 +32,10 @@ end-to-end encrypted. The room's first key travels only in the invite link.
   and form in the message stream as wet ink that dries into the sent
   message.
 - **Media is P2P too.** Files, photos (EXIF/GPS stripped by re-encode), and
-  voice notes transfer directly between browsers in encrypted 15 KiB chunks
-  with receiver consent. Media never passes through the signaling server. When
-  no direct path exists, a TURN server carries the encrypted traffic.
+  voice notes transfer directly between browsers in encrypted 15 KiB chunks.
+  Files over 5 MiB wait for the receiver to accept. Media never passes through
+  the signaling server. When no direct path exists, a TURN server carries the
+  encrypted traffic.
 - **History stays on devices.** Messages persist locally, encrypted at rest;
   new participants receive history from peers, encrypted. There is no server
   copy. Turn on disappearing messages and each device deletes them, media
