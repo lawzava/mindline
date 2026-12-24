@@ -13,19 +13,26 @@ test('incoming drafts keep the path label and do not restart stats polling', asy
 	const room = generateTestRoomId('draft-path');
 	const sender = await browser.newPage();
 	try {
+		await page.addInitScript(() => {
+			RTCPeerConnection.prototype.getStats = async () => {
+				const { dataset } = document.documentElement;
+				dataset.reads = String(Number(dataset.reads ?? 0) + 1);
+				return new Map<string, object>([
+					['transport', { type: 'transport', selectedCandidatePairId: 'pair' }],
+					['pair', { type: 'candidate-pair', localCandidateId: 'a', remoteCandidateId: 'b' }],
+					['a', { type: 'local-candidate', candidateType: 'host' }],
+					['b', { type: 'remote-candidate', candidateType: 'host' }]
+				]);
+			};
+		});
 		await joinRoom(page, room);
 		await joinRoom(sender, room);
 		const badge = page.getByTestId('connection-status');
 		await expect(badge).toContainText('Connected · direct', { timeout: 25000 });
 		const start = Date.now();
 		await badge.evaluate((element) => {
-			const original = RTCPeerConnection.prototype.getStats;
 			const { dataset } = element;
-			dataset.reads = '0';
-			RTCPeerConnection.prototype.getStats = function (...args) {
-				dataset.reads = String(Number(dataset.reads) + 1);
-				return original.apply(this, args);
-			};
+			document.documentElement.dataset.reads = '0';
 			new MutationObserver(() => {
 				if (!element.textContent?.includes('Connected · direct')) dataset.reset = 'yes';
 			}).observe(element, { childList: true, characterData: true, subtree: true });
@@ -36,7 +43,7 @@ test('incoming drafts keep the path label and do not restart stats polling', asy
 			await expect(page.getByTestId('draft-indicator')).toContainText(text);
 		}
 		// Allow regular polls even on slow runners, but not one read per draft.
-		const reads = Number(await badge.getAttribute('data-reads'));
+		const reads = Number(await page.locator('html').getAttribute('data-reads'));
 		expect.soft(reads).toBeLessThanOrEqual(1 + Math.floor((Date.now() - start) / 3000));
 		expect(await badge.getAttribute('data-reset')).toBeNull();
 	} finally {

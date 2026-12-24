@@ -901,6 +901,7 @@ the relay-path metadata cost disclosed in PRIVACY.md. The v1 ECDH relay
 crypto and the plaintext compatibility path are deleted. The UI labels
 a confirmed non-relayed ICE path “direct”, a TURN-backed DataChannel
 “via TURN relay” and the signaling server's last-resort relay “via server”.
+The UI states that history and files need a direct or TURN connection.
 
 ### 3.7 Message authorization
 
