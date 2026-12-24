@@ -1,11 +1,12 @@
 # Privacy Policy
 
-**Last Updated: June 2026**
+**Last Updated: December 2026**
 
 ## The short version
 
-Your messages are end-to-end encrypted with a key that exists only in your
-invite link. We cannot read them: not in transit, not at rest, not when our
+Your messages are end-to-end encrypted. The room's first key comes from
+your invite link, and later keys are created by the browsers in the room.
+We cannot read them: not in transit, not at rest, not when our
 server relays them. What we unavoidably see is rendezvous metadata: which
 rooms connect (by a name derived from the link key, not the ID in your
 link), when, and from which IP addresses.
@@ -13,8 +14,8 @@ link), when, and from which IP addresses.
 ## What is encrypted, and with what
 
 - Every message, live draft, history sync page, and media chunk is
-  AES-256-GCM encrypted using keys derived from the 256-bit key in your
-  invite link's URL fragment (`#k=...`).
+  AES-256-GCM encrypted. The first room key comes from your invite link's
+  URL fragment (`#k=...`); later ones are random.
 - URL fragments are never sent to any server by your browser.
 - Messages are signed with a per-device key, so room members cannot forge
   each other's messages, edits, or deletions.
