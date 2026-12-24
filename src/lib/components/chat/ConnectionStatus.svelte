@@ -18,12 +18,39 @@
 	import { Loader2, User } from 'lucide-svelte';
 	import { toast } from 'svelte-sonner';
 	import { cn } from '$lib/utils';
+	import { SvelteMap } from 'svelte/reactivity';
+	import { connectedLabel, type IcePath } from '$lib/p2p/ice-path';
+	import { getP2PConnection } from '$lib/p2p';
 
 	// Presence-as-subtitle: a 6px dot plus one line of text replaces the old
 	// pill cluster. Conventional status colors stay (green = connected,
 	// amber = in flight); cobalt is reserved for "someone is writing".
 
 	let isManualReconnecting = $state(false);
+	const paths = new SvelteMap<string, IcePath>();
+
+	// ICE can switch pairs without changing the DataChannel or peer list.
+	$effect(() => {
+		let stopped = false;
+		const timers = $connectedPeers
+			.filter((id) => !$relayedPeers.includes(id))
+			.map((id) => {
+				let timer: ReturnType<typeof setTimeout>;
+				async function refresh() {
+					const path = await getP2PConnection()?.getIcePath(id);
+					if (stopped) return;
+					paths.set(id, path);
+					timer = setTimeout(refresh, 3000);
+				}
+				void refresh();
+				return () => clearTimeout(timer);
+			});
+		return () => {
+			stopped = true;
+			timers.forEach((cancel) => cancel());
+			paths.clear();
+		};
+	});
 
 	function getPeerDisplayName(peerId: string): string {
 		const name = $peerNames.get(peerId);
@@ -40,26 +67,11 @@
 		}
 		switch ($connectionStatus) {
 			case 'connected': {
-				const n = $connectedPeers.length;
-				const relayed = $relayedPeers.length;
-				// Relay honesty (§3.6): ciphertext transits the server; say so.
-				if (relayed > 0) {
-					return {
-						label:
-							relayed === n
-								? 'Connected · relayed via server'
-								: `Connected · ${relayed} of ${n} relayed via server`,
-						dot: 'bg-warning',
-						pulse: false
-					};
-				}
 				return {
-					label: n
-						? n === 1
-							? 'Connected · direct'
-							: `Connected · ${n} direct`
-						: 'Connected · just you',
-					dot: 'bg-success',
+					label: connectedLabel(
+						$connectedPeers.map((id) => ($relayedPeers.includes(id) ? 'relay' : paths.get(id)))
+					),
+					dot: $relayedPeers.length ? 'bg-warning' : 'bg-success',
 					pulse: false
 				};
 			}
@@ -206,7 +218,11 @@
 									>
 									<span class="ml-auto flex flex-wrap items-center gap-2">
 										{#if isRelayed}
-											<span class="text-xs text-muted-foreground">relay</span>
+											<span class="text-xs text-muted-foreground">via server</span>
+										{:else if paths.get(peerId)}
+											<span class="text-xs text-muted-foreground">
+												{paths.get(peerId) === 'turn' ? 'via TURN relay' : 'direct'}
+											</span>
 										{/if}
 										<button
 											onclick={() => {

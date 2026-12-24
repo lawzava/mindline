@@ -21,6 +21,7 @@ import type {
 } from './types';
 import { DEFAULT_CONFIG } from './types';
 import { CooldownGate } from './cooldown';
+import { selectedIcePath, type IcePath } from './ice-path';
 
 interface SignalingAuth {
 	deviceId: string;
@@ -406,6 +407,20 @@ export class P2PConnection {
 			if (relay.verified) ids.push(relay.deviceId);
 		}
 		return ids;
+	}
+
+	async getIcePath(deviceId: string): Promise<IcePath> {
+		const clientId = this.deviceToClient.get(deviceId);
+		const peer = clientId ? this.peers.get(clientId) : undefined;
+		if (!peer?.verified || peer.chat.readyState !== 'open') return;
+		try {
+			const stats = await peer.pc.getStats();
+			if (this.isCurrentPeer(peer) && peer.chat.readyState === 'open')
+				return selectedIcePath(stats);
+		} catch {
+			// Stats are optional and can fail during teardown.
+			return undefined;
+		}
 	}
 
 	/** Peers reachable over a verified open direct channel — the only ones
