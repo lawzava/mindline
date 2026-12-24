@@ -898,8 +898,9 @@ envelope other than the relay-hello is rejected). The connection
 indicator shows relayed peers distinctly, including the post-ratchet
 stranded state ("key rotation pending direct connection", §1.4), with
 the relay-path metadata cost disclosed in PRIVACY.md. The v1 ECDH relay
-crypto and the plaintext compatibility path are deleted. UI degrades
-honestly ("direct connection needed for files").
+crypto and the plaintext compatibility path are deleted. The UI labels
+a confirmed non-relayed ICE path “direct”, a TURN-backed DataChannel
+“via TURN relay” and the signaling server's last-resort relay “via server”.
 
 ### 3.7 Message authorization
 

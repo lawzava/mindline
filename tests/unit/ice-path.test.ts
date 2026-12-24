@@ -12,6 +12,31 @@ function stats(local: string, remote: string) {
 }
 
 describe('selected ICE path', () => {
+	it('recognizes local TURN via relayProtocol even with a peer-reflexive remote', () => {
+		const report = stats('prflx', 'prflx');
+		report.set('a', { type: 'local-candidate', candidateType: 'prflx', relayProtocol: 'udp' });
+		expect(selectedIcePath(report)).toBe('turn');
+	});
+
+	it('does not claim direct for peer-reflexive candidates', () => {
+		expect(selectedIcePath(stats('host', 'prflx'))).toBeUndefined();
+		expect(selectedIcePath(stats('prflx', 'host'))).toBeUndefined();
+		expect(selectedIcePath(stats('relay', 'prflx'))).toBe('turn');
+	});
+
+	it('uses the selected pair flag only when no transport names a pair', () => {
+		const report = stats('host', 'srflx');
+		report.set('legacy', {
+			type: 'candidate-pair',
+			selected: true,
+			localCandidateId: 'unused',
+			remoteCandidateId: 'b'
+		});
+		expect(selectedIcePath(report)).toBe('direct');
+		report.delete('transport');
+		expect(selectedIcePath(report)).toBe('turn');
+	});
+
 	it('checks both ends and follows a changed selection', () => {
 		const report = stats('host', 'srflx');
 		expect(selectedIcePath(report)).toBe('direct');

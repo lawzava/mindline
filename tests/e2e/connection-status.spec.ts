@@ -1,5 +1,48 @@
 import { test, expect } from '@playwright/test';
-import { generateTestRoomId, waitForConnectionStatus, keyFragmentFor } from './helpers/test-utils';
+import {
+	generateTestRoomId,
+	waitForConnectionStatus,
+	keyFragmentFor,
+	joinRoom
+} from './helpers/test-utils';
+
+test('incoming drafts keep the path label and do not restart stats polling', async ({
+	page,
+	browser
+}) => {
+	const room = generateTestRoomId('draft-path');
+	const sender = await browser.newPage();
+	try {
+		await joinRoom(page, room);
+		await joinRoom(sender, room);
+		const badge = page.getByTestId('connection-status');
+		await expect(badge).toContainText('Connected · direct', { timeout: 25000 });
+		const start = Date.now();
+		await badge.evaluate((element) => {
+			const original = RTCPeerConnection.prototype.getStats;
+			const { dataset } = element;
+			dataset.reads = '0';
+			RTCPeerConnection.prototype.getStats = function (...args) {
+				dataset.reads = String(Number(dataset.reads) + 1);
+				return original.apply(this, args);
+			};
+			new MutationObserver(() => {
+				if (!element.textContent?.includes('Connected · direct')) dataset.reset = 'yes';
+			}).observe(element, { childList: true, characterData: true, subtree: true });
+		});
+		const input = sender.getByTestId('message-input');
+		for (const text of ['one', 'one two', 'one two three']) {
+			await input.fill(text);
+			await expect(page.getByTestId('draft-indicator')).toContainText(text);
+		}
+		// Allow regular polls even on slow runners, but not one read per draft.
+		const reads = Number(await badge.getAttribute('data-reads'));
+		expect.soft(reads).toBeLessThanOrEqual(1 + Math.floor((Date.now() - start) / 3000));
+		expect(await badge.getAttribute('data-reset')).toBeNull();
+	} finally {
+		await sender.close();
+	}
+});
 
 test.describe('Connection Status', () => {
 	test.describe.configure({ mode: 'serial' });

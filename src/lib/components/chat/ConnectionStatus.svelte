@@ -29,22 +29,27 @@
 	let isManualReconnecting = $state(false);
 	const paths = new SvelteMap<string, IcePath>();
 
+	// Drafts update peer names and re-emit both arrays. Only membership
+	// changes should restart polling and clear the displayed paths.
+	const icePeerKey = $derived(
+		JSON.stringify($connectedPeers.filter((id) => !$relayedPeers.includes(id)).sort())
+	);
+
 	// ICE can switch pairs without changing the DataChannel or peer list.
 	$effect(() => {
 		let stopped = false;
-		const timers = $connectedPeers
-			.filter((id) => !$relayedPeers.includes(id))
-			.map((id) => {
-				let timer: ReturnType<typeof setTimeout>;
-				async function refresh() {
-					const path = await getP2PConnection()?.getIcePath(id);
-					if (stopped) return;
-					paths.set(id, path);
-					timer = setTimeout(refresh, 3000);
-				}
-				void refresh();
-				return () => clearTimeout(timer);
-			});
+		const timers = (JSON.parse(icePeerKey) as string[]).map((id) => {
+			let timer: ReturnType<typeof setTimeout>;
+			async function refresh() {
+				// Resolve the current peer anew even if its device id hasn't changed.
+				const path = await getP2PConnection()?.getIcePath(id);
+				if (stopped) return;
+				paths.set(id, path);
+				timer = setTimeout(refresh, 3000);
+			}
+			void refresh();
+			return () => clearTimeout(timer);
+		});
 		return () => {
 			stopped = true;
 			timers.forEach((cancel) => cancel());
@@ -270,8 +275,8 @@
 						</div>
 						{#if $relayedPeers.length > 0}
 							<p class="border-t border-border pt-2 text-xs text-muted-foreground">
-								Relayed peers get live messages only — history and files need a direct connection.
-								Encrypted messages pass through the signaling server.
+								Peers marked “via server” get live messages only. Their encrypted messages pass
+								through the signaling server. History and files need a direct or TURN connection.
 							</p>
 							{#if $rotationStranded}
 								<!-- §1.4/§3.6 honesty: room keys never transit the relay -->
