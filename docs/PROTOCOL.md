@@ -733,8 +733,10 @@ strict-direct peers are removed instead.
 | `eph`   | unordered, `maxRetransmits: 0`        | eph envelopes: drafts, presence |
 | `media-{transferId}` | ordered, reliable, in-band (DCEP, no renegotiation) | media chunks (§5) |
 
-An empty draft uses the reliable `chat` channel with the same `eph`
-envelope. Receivers ignore drafts older than the latest draft or clear.
+While typing, updates use `eph`. Clears and one fresh copy of the
+current draft after 400 ms of inactivity use reliable `chat`, still
+with the `eph` envelope. Receivers ignore drafts older than the latest
+draft or clear.
 
 Media channels MUST be closed by both sides after complete/abort; SCTP
 stream ids are recycled only after the close handshake, and close

@@ -16,6 +16,7 @@ import {
 	setupNetworkHandler,
 	cleanupNetworkHandler,
 	broadcastTyping,
+	broadcastChat,
 	getP2PConnection
 } from '$lib/p2p/manager';
 import { user, connection as status } from '$lib/stores';
@@ -24,6 +25,7 @@ vi.mock('$app/environment', () => ({ browser: false }));
 vi.mock('svelte-sonner', () => ({ toast: { error: vi.fn(), info: vi.fn() } }));
 
 class FakeChannel {
+	bufferedAmount = 0;
 	onclose: (() => void) | null = null;
 	readyState = 'open';
 	onopen: (() => void) | null = null;
@@ -343,6 +345,84 @@ describe('P2P peer callback lifecycle', () => {
 		expect(connection.isWebSocketConnected()).toBe(true);
 	});
 
+	async function draftPeer() {
+		const pc = await join();
+		await verify(pc);
+		await startManager();
+		vi.spyOn(getP2PConnection()!, 'broadcast').mockImplementation(
+			connection.broadcast.bind(connection)
+		);
+		const [chat, eph] = pc.channels;
+		chat.send.mockClear();
+		eph.send.mockClear();
+		return { chat, eph };
+	}
+
+	test('a pause repairs only the latest draft once over chat with a fresh timestamp', async () => {
+		const { chat, eph } = await draftPeer();
+		broadcastTyping('stay');
+		await vi.advanceTimersByTimeAsync(80);
+		broadcastTyping('st');
+		await vi.advanceTimersByTimeAsync(399);
+		expect(chat.send).not.toHaveBeenCalled();
+		expect(eph.send).toHaveBeenCalledTimes(2);
+		await vi.advanceTimersByTimeAsync(5000);
+		expect(chat.send).toHaveBeenCalledOnce();
+		const repair = JSON.parse(chat.send.mock.calls[0][0]);
+		const edit = JSON.parse(eph.send.mock.calls[1][0]);
+		expect(repair).toEqual({ ...edit, content: 'st', timestamp: expect.any(Number) });
+		expect(repair.timestamp).toBeGreaterThan(edit.timestamp);
+	});
+
+	test.each(['send', 'clear', 'Live off', 'disconnect'])(
+		'%s cancels a pending repair',
+		async (action) => {
+			const { chat } = await draftPeer();
+			broadcastTyping('first');
+			await vi.advanceTimersByTimeAsync(600);
+			expect(chat.send).toHaveBeenCalledOnce();
+			chat.send.mockClear();
+			broadcastTyping('second');
+			await vi.advanceTimersByTimeAsync(200);
+			if (action === 'send') broadcastChat('second', 'sent');
+			else if (action === 'disconnect') disconnectP2P();
+			else broadcastTyping(''); // Both clearing and switching Live off use this callback.
+			await vi.advanceTimersByTimeAsync(1500);
+			const messages = chat.send.mock.calls.map(([wire]) => JSON.parse(wire));
+			expect(messages).not.toContainEqual(
+				expect.objectContaining({ type: 'typing', content: 'second' })
+			);
+		}
+	);
+
+	test('a clear invalidates even a repair still being sealed', async () => {
+		const { chat } = await draftPeer();
+		broadcastTyping('pending');
+		await vi.advanceTimersByTimeAsync(100);
+		let finish!: (wire: string) => void;
+		session.sealDraft.mockImplementationOnce(() => new Promise((resolve) => (finish = resolve)));
+		await vi.advanceTimersByTimeAsync(350);
+		expect(finish).toBeTypeOf('function');
+		broadcastTyping('');
+		finish('{"type":"typing","content":"pending"}');
+		await vi.advanceTimersByTimeAsync(500);
+		expect(chat.send.mock.calls.map(([wire]) => JSON.parse(wire).content)).toEqual(['', '']);
+	});
+
+	test('oversized and backpressured repairs are skipped without affecting the next draft', async () => {
+		const { chat } = await draftPeer();
+		broadcastTyping('x'.repeat(65536));
+		await vi.advanceTimersByTimeAsync(600);
+		chat.bufferedAmount = 65536;
+		broadcastTyping('busy');
+		await vi.advanceTimersByTimeAsync(600);
+		expect(chat.send).not.toHaveBeenCalled();
+		chat.bufferedAmount = 0;
+		broadcastTyping('short');
+		await vi.advanceTimersByTimeAsync(600);
+		expect(chat.send).toHaveBeenCalledOnce();
+	});
+
 	test('a clear repeats once unless a new draft or leave cancels it', async () => {
 		await startManager();
 		const wire = vi.spyOn(getP2PConnection()!, 'broadcast');
@@ -353,12 +433,15 @@ describe('P2P peer callback lifecycle', () => {
 		broadcastTyping('');
 		broadcastTyping('resumed');
 		await vi.advanceTimersByTimeAsync(1000);
-		expect(wire).toHaveBeenCalledTimes(4);
-		expect(wire).toHaveBeenLastCalledWith(expect.objectContaining({ content: 'resumed' }));
+		expect(wire).toHaveBeenCalledTimes(5);
+		expect(wire).toHaveBeenLastCalledWith(
+			expect.objectContaining({ content: 'resumed' }),
+			expect.any(AbortSignal)
+		);
 		broadcastTyping('');
 		disconnectP2P();
 		await vi.advanceTimersByTimeAsync(1000);
-		expect(wire).toHaveBeenCalledTimes(5);
+		expect(wire).toHaveBeenCalledTimes(6);
 	});
 
 	test('leaving during signaling backoff never opens another socket', async () => {
