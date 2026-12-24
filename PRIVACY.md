@@ -4,7 +4,7 @@
 
 ## The short version
 
-Your messages are end-to-end encrypted. The room's first key exists only in
+Your messages are end-to-end encrypted. The room's first key comes from
 your invite link, and later keys are created by the browsers in the room.
 We cannot read them: not in transit, not at rest, not when our
 server relays them. What we unavoidably see is rendezvous metadata: which
